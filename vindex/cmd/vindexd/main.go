@@ -129,6 +129,8 @@ func run(ctx context.Context, args []string, onStarted func(listenAddr, metricsA
 	fs.IntVar(&tuning.KVChunkCacheSize, "kv_chunk_cache_size", 0, "Per-generation active chunk cache capacity in keys (0 = default 262144).")
 	fs.IntVar(&tuning.FetchWorkers, "fetch_workers", 0, "Number of concurrent tile fetch workers (0 = auto).")
 	fs.Uint64Var(&tuning.CommitBatchSize, "commit_batch_size", 0, "Number of leaves accumulated per batch commit (0 = default 16384).")
+	fs.Uint64Var(&tuning.CoarseCheckpointInterval, "coarse_checkpoint_interval", 0, "Leaves between Genesis Backfill MPT checkpoints (0 = default 50000000).")
+	fs.Uint64Var(&tuning.BackfillMaxPendingKeys, "backfill_max_pending_keys", 0, "Maximum pending modified keys before a Genesis Backfill MPT checkpoint (0 = default 50000000).")
 	fs.DurationVar(&tuning.PollInterval, "poll_interval", 0, "Ingestion polling interval (0 = default 10s).")
 	fs.IntVar(&tuning.DBCacheSizeMB, "db_cache_size_mb", 0, "Pebble block cache size in megabytes (0 = default 512).")
 	fs.IntVar(&tuning.DBMemTableSizeMB, "db_memtable_size_mb", 0, "Pebble memtable size in megabytes (0 = default 128).")

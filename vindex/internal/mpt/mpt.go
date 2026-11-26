@@ -17,12 +17,14 @@
 package mpt
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -56,28 +58,226 @@ type Batch struct {
 	changes []torchmpt.KeyVal
 }
 
-// PrepareBatch validates canonical keys, packs 32-byte value roots contiguously, and sorts keys once.
+// compareCanonicalKeyVal compares two validated canonical keys (printable ASCII 0x21..0x7E,
+// containing no NUL bytes), for which torchmpt.Key.Compare is equivalent to SIMD bytes.Compare.
+func compareCanonicalKeyVal(a, b torchmpt.KeyVal) int {
+	return bytes.Compare(a.Key, b.Key)
+}
+
+const (
+	parallelPrepareMinKeys    = 8192
+	sampleSortOversampleRatio = 32
+	maxPrepareSortWorkers     = 64
+)
+
+// PrepareBatch validates canonical keys, packs keys and 32-byte value roots into contiguous
+// arenas, and sorts keys once (in parallel for large batches).
 func PrepareBatch(mutations map[string][sha256.Size]byte) (Batch, error) {
-	if len(mutations) == 0 {
+	n := len(mutations)
+	if n == 0 {
 		return Batch{}, nil
 	}
-	vals := make([]byte, len(mutations)*sha256.Size)
-	changes := make([]torchmpt.KeyVal, 0, len(mutations))
+
+	workers := min(runtime.GOMAXPROCS(0), maxPrepareSortWorkers)
+	if workers <= 1 || n < parallelPrepareMinKeys {
+		return prepareBatchSequential(mutations, n)
+	}
+	return prepareBatchParallel(mutations, n, workers)
+}
+
+func prepareBatchSequential(mutations map[string][sha256.Size]byte, n int) (Batch, error) {
+	vals := make([]byte, n*sha256.Size)
+	changes := make([]torchmpt.KeyVal, n)
+	keySlabCap := min(16<<20, max(256, n*40))
+	keySlab := make([]byte, 0, keySlabCap)
+
 	i := 0
 	for k, v := range mutations {
-		if err := ValidateCanonicalKey([]byte(k)); err != nil {
+		if err := wire.ValidateCanonicalKeyString(k); err != nil {
 			return Batch{}, err
 		}
+		if len(keySlab)+len(k) > cap(keySlab) {
+			keySlab = make([]byte, 0, max(keySlabCap, len(k)))
+		}
+		kStart := len(keySlab)
+		keySlab = append(keySlab, k...)
+		kb := keySlab[kStart : kStart+len(k) : kStart+len(k)]
+
 		vb := vals[i*sha256.Size : (i+1)*sha256.Size : (i+1)*sha256.Size]
 		copy(vb, v[:])
-		changes = append(changes, torchmpt.KeyVal{
-			Key: torchmpt.Key(k),
+		changes[i] = torchmpt.KeyVal{
+			Key: torchmpt.Key(kb),
 			Val: torchmpt.Val(vb),
-		})
+		}
 		i++
 	}
-	slices.SortFunc(changes, torchmpt.KeyVal.CompareKey)
+	slices.SortFunc(changes, compareCanonicalKeyVal)
 	return Batch{changes: changes}, nil
+}
+
+// prepareBatchParallel extracts string headers from mutations in a minimal single-pass loop,
+// then validates canonical ASCII, packs keys into a single exact-sized arena, scatters into
+// oversampled splitter buckets, and sorts each disjoint bucket in parallel.
+func prepareBatchParallel(mutations map[string][sha256.Size]byte, n, workers int) (Batch, error) {
+	workers = min(workers, maxPrepareSortWorkers)
+	if workers*sampleSortOversampleRatio > n {
+		workers = n / sampleSortOversampleRatio
+	}
+	if workers <= 1 {
+		return prepareBatchSequential(mutations, n)
+	}
+
+	rawKeys := make([]string, n)
+	vals := make([]byte, n*sha256.Size)
+	i := 0
+	for k, v := range mutations {
+		rawKeys[i] = k
+		copy(vals[i*sha256.Size:(i+1)*sha256.Size], v[:])
+		i++
+	}
+
+	numSamples := workers * sampleSortOversampleRatio
+	samples := make([]string, numSamples)
+	for s := range numSamples {
+		samples[s] = rawKeys[int(uint64(s)*uint64(n)/uint64(numSamples))]
+	}
+	slices.Sort(samples)
+
+	pivots := make([]string, workers-1)
+	for p := range workers - 1 {
+		pivots[p] = samples[(p+1)*sampleSortOversampleRatio]
+	}
+
+	// Phase 1: Validate canonical ASCII and classify keys + byte lengths per bucket in parallel.
+	bucketIDs := make([]uint8, n)
+	workerCounts := make([][]int, workers)
+	workerKeyBytes := make([][]int, workers)
+	chunkSize := (n + workers - 1) / workers
+
+	var firstErr atomic.Pointer[error]
+	var wg sync.WaitGroup
+	for w := range workers {
+		start := w * chunkSize
+		if start >= n {
+			continue
+		}
+		end := min(start+chunkSize, n)
+		counts := make([]int, workers)
+		kBytes := make([]int, workers)
+		workerCounts[w] = counts
+		workerKeyBytes[w] = kBytes
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := start; idx < end; idx++ {
+				if (idx-start)&4095 == 0 && firstErr.Load() != nil {
+					return
+				}
+				k := rawKeys[idx]
+				if err := wire.ValidateCanonicalKeyString(k); err != nil {
+					errCopy := err
+					firstErr.CompareAndSwap(nil, &errCopy)
+					return
+				}
+				lo, hi := 0, len(pivots)
+				for lo < hi {
+					mid := int(uint(lo+hi) >> 1)
+					if k < pivots[mid] {
+						hi = mid
+					} else {
+						lo = mid + 1
+					}
+				}
+				bucketIDs[idx] = uint8(lo)
+				counts[lo]++
+				kBytes[lo] += len(k)
+			}
+		}()
+	}
+	wg.Wait()
+	if errPtr := firstErr.Load(); errPtr != nil {
+		return Batch{}, *errPtr
+	}
+
+	// Prefix-sum global bucket bounds, per-worker item offsets, and per-worker key-arena byte offsets.
+	bucketBounds := make([]int, workers+1)
+	workerOffsets := make([][]int, workers)
+	workerByteOffsets := make([][]int, workers)
+	for w := range workers {
+		if workerCounts[w] != nil {
+			workerOffsets[w] = make([]int, workers)
+			workerByteOffsets[w] = make([]int, workers)
+		}
+	}
+	itemOff := 0
+	byteOff := 0
+	for b := range workers {
+		bucketBounds[b] = itemOff
+		for w := range workers {
+			if workerCounts[w] != nil {
+				workerOffsets[w][b] = itemOff
+				itemOff += workerCounts[w][b]
+				workerByteOffsets[w][b] = byteOff
+				byteOff += workerKeyBytes[w][b]
+			}
+		}
+	}
+	bucketBounds[workers] = itemOff
+
+	// Phase 2: Pack key bytes contiguously by bucket and scatter KeyVal slices in parallel.
+	keyArena := make([]byte, byteOff)
+	sorted := make([]torchmpt.KeyVal, n)
+	for w := range workers {
+		start := w * chunkSize
+		if start >= n {
+			continue
+		}
+		end := min(start+chunkSize, n)
+		offs := workerOffsets[w]
+		bOffs := workerByteOffsets[w]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := start; idx < end; idx++ {
+				k := rawKeys[idx]
+				b := bucketIDs[idx]
+
+				ks := bOffs[b]
+				ke := ks + len(k)
+				copy(keyArena[ks:ke], k)
+				bOffs[b] = ke
+
+				vb := vals[idx*sha256.Size : (idx+1)*sha256.Size : (idx+1)*sha256.Size]
+				sorted[offs[b]] = torchmpt.KeyVal{
+					Key: torchmpt.Key(keyArena[ks:ke:ke]),
+					Val: torchmpt.Val(vb),
+				}
+				offs[b]++
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Release transient staging slices before Phase 3 so GC can reclaim them on multi-million-key checkpoints.
+	rawKeys = nil
+	bucketIDs = nil
+
+	// Phase 3: Sort each disjoint bucket in place in parallel.
+	for b := range workers {
+		bStart := bucketBounds[b]
+		bEnd := bucketBounds[b+1]
+		if bEnd-bStart <= 1 {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			slices.SortFunc(sorted[bStart:bEnd], compareCanonicalKeyVal)
+		}()
+	}
+	wg.Wait()
+
+	return Batch{changes: sorted}, nil
 }
 
 type syncCtl struct {
