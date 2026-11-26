@@ -153,6 +153,8 @@ func TestKVIndexer_SyncBarriersAndUnalignedOffsets(t *testing.T) {
 func TestKVIndexer_GenerationalCacheAndUint16Boundary(t *testing.T) {
 	ctx := context.Background()
 	db, idx := openTestStore(t, ChunkSize)
+	const customCacheCap = 128
+	idx.SetMaxCacheKeys(customCacheCap)
 
 	const hotKey = "hot_boundary_key"
 	hotHash := sha256.Sum256([]byte(hotKey))
@@ -164,7 +166,7 @@ func TestKVIndexer_GenerationalCacheAndUint16Boundary(t *testing.T) {
 		t.Fatalf("IndexMappedBatch 1 failed: %v", err)
 	}
 
-	for i := range maxGenChunkCacheSize + 5 {
+	for i := range customCacheCap + 5 {
 		var k [32]byte
 		binary.BigEndian.PutUint64(k[:], uint64(i+100))
 		idx.currentCache[k] = activeChunkEntry{chunkNum: 0, record: &chunkRecord{}}
@@ -444,6 +446,88 @@ func TestKVIndexer_StagedBatch_MultiSlabAndRollback(t *testing.T) {
 	}
 }
 
+func TestKVIndexer_BatchMutationsSortedByKeyHash(t *testing.T) {
+	ctx := context.Background()
+	_, idx := openTestStore(t, 16)
+
+	// Single-worker writesBuf and multi-worker workerWritesBufs must both emit
+	// chunk keys in strictly ascending Pebble comparator order ('c' + KeyHash + ^chunkNum).
+	for _, workers := range []int{1, 4} {
+		idx.SetNumWorkers(workers)
+		idx.ClearCache()
+
+		keyIndices := make(map[string][]uint64, 80)
+		for i := range 80 {
+			// Span 3 chunks (chunkSize=16 -> chunks 0, 1, 2) so per-key ^chunkNum ordering is also tested.
+			keyIndices[fmt.Sprintf("com.example.order-%03d.", i)] = []uint64{uint64(i % 16), uint64(16 + (i % 16)), uint64(32 + (i % 16))}
+		}
+		if _, _, _, err := idx.buildBatchMutations(ctx, nil, nil, 0, &MappedBatch{
+			StartLeafIdx: 0,
+			EndLeafIdx:   64,
+			KeyIndices:   keyIndices,
+		}, 64); err != nil {
+			t.Fatalf("workers=%d buildBatchMutations failed: %v", workers, err)
+		}
+
+		var allKeys [][41]byte
+		if workers == 1 {
+			for _, w := range idx.writesBuf {
+				allKeys = append(allKeys, w.key)
+			}
+		} else {
+			for _, wSlice := range idx.workerWritesBufs[:workers] {
+				for _, w := range wSlice {
+					allKeys = append(allKeys, w.key)
+				}
+			}
+		}
+		if len(allKeys) != 80*3 {
+			t.Fatalf("workers=%d emitted %d chunk writes, want %d", workers, len(allKeys), 80*3)
+		}
+		for i := 1; i < len(allKeys); i++ {
+			if bytes.Compare(allKeys[i-1][:], allKeys[i][:]) >= 0 {
+				t.Fatalf("workers=%d chunk mutations out of order at %d: %x >= %x", workers, i, allKeys[i-1], allKeys[i])
+			}
+		}
+	}
+
+	// SetNumWorkers must clamp extreme values to [1, maxKVIndexerWorkers].
+	idx.SetNumWorkers(0)
+	if idx.numWorkers != 1 {
+		t.Fatalf("SetNumWorkers(0) = %d, want 1", idx.numWorkers)
+	}
+	idx.SetNumWorkers(maxKVIndexerWorkers * 4)
+	if idx.numWorkers != maxKVIndexerWorkers {
+		t.Fatalf("SetNumWorkers(%d) = %d, want %d", maxKVIndexerWorkers*4, idx.numWorkers, maxKVIndexerWorkers)
+	}
+	// Verify GetKeyValueRoots works cleanly at maxKVIndexerWorkers with more keys than workers.
+	const numKeys = 300
+	keys := make([]string, numKeys)
+	keyIndices := make(map[string][]uint64, numKeys)
+	for i := range numKeys {
+		k := fmt.Sprintf("com.example.maxw-%04d.", i)
+		keys[i] = k
+		keyIndices[k] = []uint64{uint64(i)}
+	}
+	res, err := idx.IndexMappedBatch(ctx, &MappedBatch{
+		StartLeafIdx: 0,
+		EndLeafIdx:   numKeys,
+		KeyIndices:   keyIndices,
+	}, nil, numKeys)
+	if err != nil {
+		t.Fatalf("IndexMappedBatch(maxWorkers) failed: %v", err)
+	}
+	got, err := idx.GetKeyValueRoots(ctx, keys, numKeys)
+	if err != nil || len(got) != numKeys {
+		t.Fatalf("GetKeyValueRoots(maxWorkers) len=%d err=%v, want %d", len(got), err, numKeys)
+	}
+	for _, k := range keys {
+		if got[k] != res.ModifiedKeyValueRoots[k] {
+			t.Fatalf("GetKeyValueRoots(maxWorkers)[%q] mismatch", k)
+		}
+	}
+}
+
 func BenchmarkKVIndexer_IndexBatch_1000Keys(b *testing.B) {
 	for _, workers := range []int{1, 4, 8} {
 		b.Run(fmt.Sprintf("workers_%d", workers), func(b *testing.B) {
@@ -483,5 +567,125 @@ func BenchmarkKVIndexer_IndexBatch_1000Keys(b *testing.B) {
 				leafOffset += numKeys
 			}
 		})
+	}
+}
+
+func BenchmarkKVIndexer_ColdCache_L6SSTables(b *testing.B) {
+	for _, workers := range []int{1, 8} {
+		b.Run(fmt.Sprintf("workers_%d", workers), func(b *testing.B) {
+			ctx := context.Background()
+			db, err := Open(b.TempDir(), &Options{CacheSizeMB: 64})
+			if err != nil {
+				b.Fatalf("Open failed: %v", err)
+			}
+			defer func() { _ = db.Close() }()
+
+			idx := NewKVIndexer(db)
+			idx.SetNumWorkers(workers)
+
+			// Seed 40,000 existing keys and compact down to L6 so the LSM matches late-stage backfill.
+			const existingKeys = 40000
+			seedMap := make(map[string][]uint64, existingKeys)
+			for i := range existingKeys {
+				seedMap[fmt.Sprintf("com.example.existing-%06d.", i)] = []uint64{uint64(i)}
+			}
+			const targetSize = uint64(1_000_000_000)
+			if _, err := idx.IndexMappedBatch(ctx, &MappedBatch{
+				StartLeafIdx: 0,
+				EndLeafIdx:   existingKeys,
+				KeyIndices:   seedMap,
+			}, nil, targetSize); err != nil {
+				b.Fatalf("seed IndexMappedBatch failed: %v", err)
+			}
+			if err := db.Sync(); err != nil {
+				b.Fatalf("Sync failed: %v", err)
+			}
+			if err := db.db.Compact([]byte{0x00}, []byte{0xFF}, true); err != nil {
+				b.Fatalf("Compact to L6 failed: %v", err)
+			}
+
+			// Pre-build slabs of 2,000 keys (50% cold renewals of L6 keys, 50% brand-new keys).
+			const slabKeys = 2000
+			const numSlabs = 16
+			slabs := make([]map[string][]uint64, numSlabs)
+			for s := range numSlabs {
+				m := make(map[string][]uint64, slabKeys)
+				for j := range slabKeys / 2 {
+					renewID := (s*(slabKeys/2) + j*19) % existingKeys
+					m[fmt.Sprintf("com.example.existing-%06d.", renewID)] = []uint64{0}
+				}
+				for j := range slabKeys / 2 {
+					m[fmt.Sprintf("com.example.ephemeral-%d-%06d.", s, j)] = []uint64{0}
+				}
+				slabs[s] = m
+			}
+
+			leafOffset := uint64(existingKeys)
+			var iterNum int
+			b.ReportAllocs()
+
+			for b.Loop() {
+				idx.ClearCache()
+				template := slabs[iterNum%numSlabs]
+				keyIndices := make(map[string][]uint64, slabKeys)
+				var j uint64
+				for k := range template {
+					keyIndices[k] = []uint64{leafOffset + j}
+					j++
+				}
+				if _, err := idx.IndexMappedBatch(ctx, &MappedBatch{
+					StartLeafIdx: leafOffset,
+					EndLeafIdx:   leafOffset + slabKeys,
+					KeyIndices:   keyIndices,
+				}, nil, targetSize); err != nil {
+					b.Fatalf("IndexMappedBatch failed: %v", err)
+				}
+				leafOffset += slabKeys
+				iterNum++
+			}
+		})
+	}
+}
+
+func BenchmarkKVIndexer_GetKeyValueRoots_L6SSTables(b *testing.B) {
+	ctx := context.Background()
+	db, err := Open(b.TempDir(), &Options{CacheSizeMB: 64})
+	if err != nil {
+		b.Fatalf("Open failed: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	idx := NewKVIndexer(db)
+	idx.SetNumWorkers(8)
+
+	const existingKeys = 40000
+	seedMap := make(map[string][]uint64, existingKeys)
+	for i := range existingKeys {
+		seedMap[fmt.Sprintf("com.example.existing-%06d.", i)] = []uint64{uint64(i)}
+	}
+	if _, err := idx.IndexMappedBatch(ctx, &MappedBatch{
+		StartLeafIdx: 0,
+		EndLeafIdx:   existingKeys,
+		KeyIndices:   seedMap,
+	}, nil, existingKeys); err != nil {
+		b.Fatalf("seed failed: %v", err)
+	}
+	if err := db.db.Compact([]byte{0x00}, []byte{0xFF}, true); err != nil {
+		b.Fatalf("Compact failed: %v", err)
+	}
+
+	queryKeys := make([]string, 4000)
+	for i := range 2000 {
+		queryKeys[i] = fmt.Sprintf("com.example.existing-%06d.", (i*19)%existingKeys)
+	}
+	for i := range 2000 {
+		queryKeys[2000+i] = fmt.Sprintf("com.example.absent-%06d.", i)
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := idx.GetKeyValueRoots(ctx, queryKeys, existingKeys); err != nil {
+			b.Fatalf("GetKeyValueRoots failed: %v", err)
+		}
 	}
 }

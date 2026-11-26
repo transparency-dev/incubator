@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -180,10 +181,102 @@ func TestBuildPebbleOptions(t *testing.T) {
 	if pOpts.MaxOpenFiles < 500 {
 		t.Errorf("expected auto-tuned MaxOpenFiles >= 500, got %d", pOpts.MaxOpenFiles)
 	}
+	if pOpts.MemTableSize != 128<<20 || pOpts.L0CompactionThreshold != 8 || pOpts.MaxConcurrentCompactions() != 8 {
+		t.Errorf("unexpected default Pebble options: mem=%d l0=%d comp=%d",
+			pOpts.MemTableSize, pOpts.L0CompactionThreshold, pOpts.MaxConcurrentCompactions())
+	}
 	if len(pOpts.Levels) != 7 {
 		t.Fatalf("expected 7 levels, got %d", len(pOpts.Levels))
 	}
 	if pOpts.Levels[2].TargetFileSize != 8<<20 || pOpts.Levels[3].TargetFileSize != 16<<20 {
 		t.Errorf("unexpected TargetFileSize: L2=%d L3=%d", pOpts.Levels[2].TargetFileSize, pOpts.Levels[3].TargetFileSize)
+	}
+
+	customOpts, customCache, _ := buildPebbleOptions(t.TempDir(), &Options{
+		CacheSizeMB:              64,
+		MemTableSizeMB:           256,
+		L0CompactionThreshold:    12,
+		MaxConcurrentCompactions: 16,
+	})
+	defer customCache.Unref()
+	if customOpts.MemTableSize != 256<<20 || customOpts.L0CompactionThreshold != 12 || customOpts.L0StopWritesThreshold != 48 || customOpts.MaxConcurrentCompactions() != 16 {
+		t.Errorf("unexpected custom Pebble options: mem=%d l0=%d l0Stop=%d comp=%d",
+			customOpts.MemTableSize, customOpts.L0CompactionThreshold, customOpts.L0StopWritesThreshold, customOpts.MaxConcurrentCompactions())
+	}
+
+	overflowOpts, overflowCache, _ := buildPebbleOptions(t.TempDir(), &Options{
+		CacheSizeMB:           16,
+		MemTableSizeMB:        math.MaxInt,
+		L0CompactionThreshold: math.MaxInt / 2,
+	})
+	defer overflowCache.Unref()
+	if overflowOpts.L0StopWritesThreshold != math.MaxInt {
+		t.Errorf("L0StopWritesThreshold overflow guard = %d, want %d", overflowOpts.L0StopWritesThreshold, math.MaxInt)
+	}
+	if overflowOpts.MemTableSize == 0 {
+		t.Error("MemTableSize wrapped around to 0 on large MemTableSizeMB")
+	}
+}
+
+func TestDB_L6BloomFiltersEnabled(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(t.TempDir(), &Options{CacheSizeMB: 16})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	idx := NewKVIndexer(db)
+	seed := make(map[string][]uint64, 500)
+	for i := range 500 {
+		seed[fmt.Sprintf("com.example.present-%04d.", i)] = []uint64{uint64(i)}
+	}
+	if _, err := idx.IndexMappedBatch(ctx, &MappedBatch{
+		StartLeafIdx: 0,
+		EndLeafIdx:   500,
+		KeyIndices:   seed,
+	}, nil, 1000); err != nil {
+		t.Fatalf("seed IndexMappedBatch failed: %v", err)
+	}
+	if err := db.Sync(); err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+	if err := db.db.Compact([]byte{0x00}, []byte{0xFF}, true); err != nil {
+		t.Fatalf("Compact to L6 failed: %v", err)
+	}
+	if l6Files := db.db.Metrics().Levels[6].NumFiles; l6Files == 0 {
+		t.Fatalf("expected compacted SSTables in L6, got %d files", l6Files)
+	}
+
+	// 1. Read path (Lookup) on absent keys must hit L6 table Bloom filters.
+	beforeLookupHits := db.db.Metrics().Filter.Hits
+	for i := range 100 {
+		h := sha256.Sum256([]byte(fmt.Sprintf("com.example.absent-read-%04d.", i)))
+		res, err := db.Lookup(h, nil, 10, 500)
+		if err != nil || len(res.MatchedIndices) != 0 {
+			t.Fatalf("Lookup(absent) = %+v, err=%v", res, err)
+		}
+	}
+	afterLookupHits := db.db.Metrics().Filter.Hits
+	if afterLookupHits <= beforeLookupHits {
+		t.Fatalf("expected L6 Bloom filter hits on Lookup(absent), hits remained %d", afterLookupHits)
+	}
+
+	// 2. Write path (IndexMappedBatch cold cache) on brand-new keys must also hit L6 Bloom filters.
+	idx.ClearCache()
+	ephemeral := make(map[string][]uint64, 100)
+	for i := range 100 {
+		ephemeral[fmt.Sprintf("com.example.ephemeral-write-%04d.", i)] = []uint64{uint64(500 + i)}
+	}
+	if _, err := idx.IndexMappedBatch(ctx, &MappedBatch{
+		StartLeafIdx: 500,
+		EndLeafIdx:   600,
+		KeyIndices:   ephemeral,
+	}, nil, 1000); err != nil {
+		t.Fatalf("ephemeral IndexMappedBatch failed: %v", err)
+	}
+	afterWriteHits := db.db.Metrics().Filter.Hits
+	if afterWriteHits <= afterLookupHits {
+		t.Fatalf("expected L6 Bloom filter hits during cold IndexMappedBatch, hits remained %d", afterWriteHits)
 	}
 }

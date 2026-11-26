@@ -830,3 +830,72 @@ func TestEngine_MLDSA44OutputLog_EndToEnd(t *testing.T) {
 		t.Fatalf("Values(pqc-key) = %v, want [0]", gotIndices)
 	}
 }
+
+func TestEngine_EmptyTileCacheDirAndTuningOptions(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	inSKey, inVKey, err := note.GenerateKey(rand.Reader, "test.nocache.in")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inSigner, _ := note.NewSigner(inSKey)
+	inVerifier, _ := note.NewVerifier(inVKey)
+	inPolicy, err := client.SingleKeyPolicy("test.nocache.in", inVerifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	outSKey, outVKey, err := note.GenerateKey(rand.Reader, "test.nocache.out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outSigner, _ := note.NewSigner(outSKey)
+	outVerifier, _ := note.NewVerifier(outVKey)
+
+	rootDir := t.TempDir()
+	inLogDir := filepath.Join(rootDir, "inlog")
+	newPOSIXInputLog(t, ctx, inLogDir, inSigner)([]byte("nocache-key alpha"), []byte("nocache-key beta"))
+
+	engine, err := vindex.New(vindex.StorageConfig{
+		DBPath:       filepath.Join(rootDir, "db"),
+		MPTDir:       testMPTDir(rootDir, "mpt"),
+		OutputLogDir: filepath.Join(rootDir, "outlog"),
+		// TileCacheDir intentionally empty: must operate without in-RAM clone FIFO or reaper errors.
+	}, outSigner,
+		vindex.WithInputLog("file://"+inLogDir, inPolicy, wasmhosttest.Host()),
+		vindex.WithTuning(vindex.TuningOptions{
+			ChunkSize:                  64,
+			KVIndexerWorkers:           2,
+			KVChunkCacheSize:           512,
+			DBCacheSizeMB:              16,
+			DBMemTableSizeMB:           16,
+			DBL0CompactionThreshold:    4,
+			DBMaxConcurrentCompactions: 2,
+		}),
+	)
+	if err != nil {
+		t.Fatalf("vindex.New(empty TileCacheDir) failed: %v", err)
+	}
+	defer func() { _ = engine.Close() }()
+
+	if err := engine.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce(empty TileCacheDir) failed: %v", err)
+	}
+
+	ts := httptest.NewServer(engine.Handler())
+	defer ts.Close()
+	outPolicy, _ := client.SingleKeyPolicy("test.nocache.out", outVerifier)
+	cli, err := client.New(ts.URL, client.Config{
+		ExpectedOutputLogOrigin: "test.nocache.out",
+		OutputLogPolicy:         outPolicy,
+		ExpectedInputLogOrigin:  "test.nocache.in",
+	}, client.WithHTTPClient(ts.Client()))
+	if err != nil {
+		t.Fatalf("client.New failed: %v", err)
+	}
+	res, err := cli.LookupKey(ctx, "nocache-key")
+	if err != nil || len(res.Keys) != 1 {
+		t.Fatalf("LookupKey(nocache-key) = %+v, err=%v", res, err)
+	}
+}

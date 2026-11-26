@@ -71,7 +71,7 @@ type consistencyProver interface {
 }
 
 const (
-	defaultCommitBatchSize          uint64 = 4096
+	defaultCommitBatchSize          uint64 = 16384
 	defaultCoarseCheckpointInterval uint64 = 50_000_000
 	defaultBackfillMaxPendingKeys   uint64 = 50_000_000
 )

@@ -70,7 +70,7 @@ var (
 )
 
 const (
-	defaultCommitBatchSize          uint64 = 4096
+	defaultCommitBatchSize          uint64 = 16384
 	defaultCoarseCheckpointInterval uint64 = 1_000_000
 )
 

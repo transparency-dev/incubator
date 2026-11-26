@@ -18,12 +18,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 	"runtime"
 	"slices"
 	"time"
+	"unsafe"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/transparency-dev/incubator/vindex/internal/metrics"
@@ -38,20 +40,30 @@ type activeChunkEntry struct {
 	runningRange *compactRange
 }
 
-// maxGenChunkCacheSize bounds the in-memory active chunk cache.
-const maxGenChunkCacheSize = 131072
+// defaultGenChunkCacheSize bounds each generation of the in-memory active chunk cache
+// (2 generations = up to 524,288 cached keys by default).
+const (
+	defaultGenChunkCacheSize = 262144
+	// maxKVIndexerWorkers caps parallel KVIndexer workers to 256 so 1-byte radix
+	// partitioning on SHA-256 hash[0] maps densely into disjoint SSTable ranges
+	// without empty buckets or excessive per-worker metadata.
+	maxKVIndexerWorkers = 256
+)
 
 // KVIndexer indexes mapped batches into Pebble inverted chunks ('c') and maintains Merkle compact ranges.
 type KVIndexer struct {
 	db        *DB
 	chunkSize uint64
 
-	currentCache  map[[sha256.Size]byte]activeChunkEntry
-	previousCache map[[sha256.Size]byte]activeChunkEntry
-	marshalBuf    []byte
-	writesBuf     []chunkMutation
-	numWorkers    int
-	hasUnsynced   bool
+	currentCache      map[[sha256.Size]byte]activeChunkEntry
+	previousCache     map[[sha256.Size]byte]activeChunkEntry
+	maxCacheSize      int
+	marshalBuf        []byte
+	writesBuf         []chunkMutation
+	workerMarshalBufs [][]byte
+	workerWritesBufs  [][]chunkMutation
+	numWorkers        int
+	hasUnsynced       bool
 }
 
 // NewKVIndexer creates a new KVIndexer using db's configured chunk size.
@@ -64,13 +76,21 @@ func NewKVIndexer(db *DB) *KVIndexer {
 		db:           db,
 		chunkSize:    chunkSize,
 		currentCache: make(map[[sha256.Size]byte]activeChunkEntry, 1024),
+		maxCacheSize: defaultGenChunkCacheSize,
 		numWorkers:   min(8, max(1, runtime.GOMAXPROCS(0)/2)),
 	}
 }
 
-// SetNumWorkers sets the number of worker goroutines for parallel key indexing.
+// SetNumWorkers sets the number of worker goroutines for parallel key indexing (clamped to [1, 256]).
 func (idx *KVIndexer) SetNumWorkers(n int) {
-	idx.numWorkers = max(1, n)
+	idx.numWorkers = min(max(1, n), maxKVIndexerWorkers)
+}
+
+// SetMaxCacheKeys sets the per-generation capacity of the active chunk cache.
+func (idx *KVIndexer) SetMaxCacheKeys(n int) {
+	if n > 0 {
+		idx.maxCacheSize = n
+	}
 }
 
 // ClearCache evicts all cached active chunk descriptors.
@@ -210,9 +230,13 @@ func (idx *KVIndexer) StageMappedBatch(ctx context.Context, stagedBatch *Batch, 
 }
 
 func (idx *KVIndexer) recordCachedEntries(newCached map[[sha256.Size]byte]activeChunkEntry) {
-	if len(idx.currentCache)+len(newCached) > maxGenChunkCacheSize {
+	limit := idx.maxCacheSize
+	if limit <= 0 {
+		limit = defaultGenChunkCacheSize
+	}
+	if len(idx.currentCache)+len(newCached) > limit {
 		idx.previousCache = idx.currentCache
-		idx.currentCache = make(map[[sha256.Size]byte]activeChunkEntry, maxGenChunkCacheSize)
+		idx.currentCache = make(map[[sha256.Size]byte]activeChunkEntry, min(limit, max(1024, len(newCached)*2)))
 	}
 	for k, v := range newCached {
 		idx.currentCache[k] = v
@@ -222,9 +246,34 @@ func (idx *KVIndexer) recordCachedEntries(newCached map[[sha256.Size]byte]active
 // newRawIterLocked opens a Pebble iterator while the caller's enclosing Batch already holds idx.db.closeMu.RLock().
 func (idx *KVIndexer) newRawIterLocked(pBatch *pebble.Batch) (*pebble.Iterator, error) {
 	if pBatch != nil && pBatch.Indexed() {
-		return pBatch.NewIter(nil)
+		return pBatch.NewIter(defaultIterOpts)
 	}
-	return idx.db.db.NewIter(nil)
+	return idx.db.db.NewIter(defaultIterOpts)
+}
+
+func sha256KeyString(s string) [sha256.Size]byte {
+	return sha256.Sum256(unsafe.Slice(unsafe.StringData(s), len(s)))
+}
+
+func compareKeyHash(a, b [sha256.Size]byte) int {
+	aw := binary.BigEndian.Uint64(a[:8])
+	bw := binary.BigEndian.Uint64(b[:8])
+	if aw != bw {
+		if aw < bw {
+			return -1
+		}
+		return 1
+	}
+	return bytes.Compare(a[8:], b[8:])
+}
+
+func isStrictlyIncreasing(s []uint64) bool {
+	for i := 1; i < len(s); i++ {
+		if s[i] <= s[i-1] {
+			return false
+		}
+	}
+	return true
 }
 
 type preparedKey struct {
@@ -241,23 +290,18 @@ func (idx *KVIndexer) buildBatchMutations(
 	batch *MappedBatch,
 	targetSize uint64,
 ) (map[string][sha256.Size]byte, map[[sha256.Size]byte]activeChunkEntry, uint64, error) {
-	canonKeys := make([]string, 0, len(batch.KeyIndices))
-	for k, rawIndices := range batch.KeyIndices {
-		if err := wire.ValidateCanonicalKey([]byte(k)); err != nil {
+	var maxLeafPlusOne uint64
+	prepared := make([]preparedKey, 0, len(batch.KeyIndices))
+	for ck, rawIndices := range batch.KeyIndices {
+		if err := wire.ValidateCanonicalKeyString(ck); err != nil {
 			return nil, nil, 0, err
 		}
 		if len(rawIndices) == 0 {
 			continue
 		}
-		canonKeys = append(canonKeys, k)
-	}
-	slices.Sort(canonKeys)
-
-	var maxLeafPlusOne uint64
-	prepared := make([]preparedKey, len(canonKeys))
-	for i, ck := range canonKeys {
-		indices := slices.Clone(batch.KeyIndices[ck])
-		if len(indices) > 1 {
+		indices := rawIndices
+		if len(indices) > 1 && !isStrictlyIncreasing(indices) {
+			indices = slices.Clone(rawIndices)
 			if !slices.IsSorted(indices) {
 				slices.Sort(indices)
 			}
@@ -270,11 +314,11 @@ func (idx *KVIndexer) buildBatchMutations(
 		if lastIdx+1 > maxLeafPlusOne {
 			maxLeafPlusOne = lastIdx + 1
 		}
-		prepared[i] = preparedKey{
+		prepared = append(prepared, preparedKey{
 			canon:   ck,
-			hash:    sha256.Sum256([]byte(ck)),
+			hash:    sha256KeyString(ck),
 			indices: indices,
-		}
+		})
 	}
 
 	newKVSize := batch.EndLeafIdx
@@ -289,15 +333,55 @@ func (idx *KVIndexer) buildBatchMutations(
 		return make(map[string][sha256.Size]byte), nil, newKVSize, nil
 	}
 
+	isStaged := pBatch != nil && pBatch.Indexed()
+	// Non-staged callers (IndexMappedBatch) mutate cached descriptors in place to avoid
+	// per-key heap clones; callers MUST invoke idx.ClearCache() on any error (including
+	// post-build db.Apply failures) so partial in-place mutations are never reused.
+	inPlaceCache := !isStaged
+
 	const parallelThreshold = 32
 	const minKeysPerWorker = 16
 	workers := 1
-	if idx.numWorkers > 1 && len(prepared) >= parallelThreshold && (pBatch == nil || !pBatch.Indexed()) {
-		workers = max(1, min(idx.numWorkers, len(prepared)/minKeysPerWorker))
+	if idx.numWorkers > 1 && len(prepared) >= parallelThreshold && !isStaged {
+		workers = min(max(1, min(idx.numWorkers, len(prepared)/minKeysPerWorker)), maxKVIndexerWorkers)
+	}
+
+	var partBounds []int
+	if workers == 1 {
+		// Sort by SHA-256 KeyHash (matching Pebble's 'c' + KeyHash SSTable layout)
+		// so the iterator scans SSTables monotonically forward and stages sorted writes.
+		slices.SortFunc(prepared, func(a, b preparedKey) int {
+			return compareKeyHash(a.hash, b.hash)
+		})
+	} else {
+		// SHA-256 first bytes are uniformly distributed over 0..255: radix-partition into
+		// disjoint [startHash, endHash) worker buckets in O(N), then sort each bucket in parallel.
+		counts := make([]int, workers)
+		for i := range prepared {
+			b := (int(prepared[i].hash[0]) * workers) >> 8
+			counts[b]++
+		}
+		partBounds = make([]int, workers+1)
+		for w := range workers {
+			partBounds[w+1] = partBounds[w] + counts[w]
+		}
+		partitioned := make([]preparedKey, len(prepared))
+		cursors := slices.Clone(partBounds[:workers])
+		for i := range prepared {
+			b := (int(prepared[i].hash[0]) * workers) >> 8
+			partitioned[cursors[b]] = prepared[i]
+			cursors[b]++
+		}
+		prepared = partitioned
 	}
 
 	results := make([]keyProcessResult, len(prepared))
-	runPartition := func(pCtx context.Context, start, end int, marshalBuf []byte, writes []chunkMutation) (_ []byte, _ []chunkMutation, retErr error) {
+	runPartition := func(pCtx context.Context, start, end int, sortSlice bool, marshalBuf []byte, writes []chunkMutation) (_ []byte, _ []chunkMutation, retErr error) {
+		if sortSlice && end-start > 1 {
+			slices.SortFunc(prepared[start:end], func(a, b preparedKey) int {
+				return compareKeyHash(a.hash, b.hash)
+			})
+		}
 		var wIter *pebble.Iterator
 		defer func() {
 			if wIter != nil {
@@ -323,7 +407,7 @@ func (idx *KVIndexer) buildBatchMutations(
 			}
 			pk := &prepared[i]
 			res, newBuf, err := idx.processKey(
-				pk.hash, pk.indices, batchCache, persistedKVSize, newKVSize,
+				pk.hash, pk.indices, batchCache, inPlaceCache, persistedKVSize, newKVSize,
 				marshalBuf, &writes, getIter,
 			)
 			if err != nil {
@@ -337,7 +421,7 @@ func (idx *KVIndexer) buildBatchMutations(
 
 	if workers == 1 {
 		var err error
-		idx.marshalBuf, idx.writesBuf, err = runPartition(ctx, 0, len(prepared), idx.marshalBuf[:0], idx.writesBuf[:0])
+		idx.marshalBuf, idx.writesBuf, err = runPartition(ctx, 0, len(prepared), false, idx.marshalBuf[:0], idx.writesBuf[:0])
 		if err != nil {
 			return nil, nil, 0, err
 		}
@@ -345,27 +429,39 @@ func (idx *KVIndexer) buildBatchMutations(
 			return nil, nil, 0, err
 		}
 	} else {
-		partSize := (len(prepared) + workers - 1) / workers
-		workerWrites := make([][]chunkMutation, workers)
+		if len(idx.workerMarshalBufs) < workers {
+			prev := len(idx.workerMarshalBufs)
+			idx.workerMarshalBufs = slices.Grow(idx.workerMarshalBufs, workers-prev)[:workers]
+			idx.workerWritesBufs = slices.Grow(idx.workerWritesBufs, workers-prev)[:workers]
+		}
 		g, gCtx := errgroup.WithContext(ctx)
 
 		for w := range workers {
-			start := w * partSize
-			if start >= len(prepared) {
+			start := partBounds[w]
+			end := partBounds[w+1]
+			if start >= end {
+				idx.workerWritesBufs[w] = idx.workerWritesBufs[w][:0]
 				continue
 			}
-			end := min(start+partSize, len(prepared))
+			mBuf := idx.workerMarshalBufs[w][:0]
+			if cap(mBuf) < (end-start)*64 {
+				mBuf = make([]byte, 0, (end-start)*64)
+			}
+			wBuf := idx.workerWritesBufs[w][:0]
+			if cap(wBuf) < end-start {
+				wBuf = make([]chunkMutation, 0, end-start)
+			}
 			g.Go(func() error {
 				var err error
-				_, workerWrites[w], err = runPartition(gCtx, start, end, make([]byte, 0, (end-start)*64), make([]chunkMutation, 0, end-start))
+				idx.workerMarshalBufs[w], idx.workerWritesBufs[w], err = runPartition(gCtx, start, end, true, mBuf, wBuf)
 				return err
 			})
 		}
 		if err := g.Wait(); err != nil {
 			return nil, nil, 0, err
 		}
-		for _, wWrites := range workerWrites {
-			if err := applyChunkMutations(pBatch, wWrites); err != nil {
+		for w := range workers {
+			if err := applyChunkMutations(pBatch, idx.workerWritesBufs[w]); err != nil {
 				return nil, nil, 0, err
 			}
 		}
@@ -416,6 +512,7 @@ func (idx *KVIndexer) processKey(
 	keyHash [sha256.Size]byte,
 	indices []uint64,
 	batchCache map[[sha256.Size]byte]activeChunkEntry,
+	inPlaceCache bool,
 	persistedKVSize uint64,
 	newKVSize uint64,
 	marshalBuf []byte,
@@ -456,14 +553,22 @@ func (idx *KVIndexer) processKey(
 	if !inCache {
 		cached, inCache = idx.previousCache[keyHash]
 	}
-	if inCache {
+	if inCache && cached.record != nil && cached.runningRange != nil {
 		currChunkNum = cached.chunkNum
-		rec = &chunkRecord{
-			Preceding:       cached.record.Preceding,
-			CompactRange:    slices.Clone(cached.record.CompactRange),
-			RelativeIndices: slices.Clone(cached.record.RelativeIndices),
+		if inPlaceCache {
+			rec = cached.record
+			runningRange = cached.runningRange
+		} else {
+			prevRel := cached.record.RelativeIndices
+			relClone := make([]uint16, len(prevRel), len(prevRel)+len(unpersisted))
+			copy(relClone, prevRel)
+			rec = &chunkRecord{
+				Preceding:       cached.record.Preceding,
+				CompactRange:    slices.Clone(cached.record.CompactRange),
+				RelativeIndices: relClone,
+			}
+			runningRange = cached.runningRange.clone()
 		}
-		runningRange = cached.runningRange.clone()
 	} else {
 		prefix := encodeChunkPrefix(keyHash)
 		iter, err := getIter()
@@ -482,7 +587,7 @@ func (idx *KVIndexer) processKey(
 				return keyProcessResult{}, marshalBuf, fmt.Errorf("failed to decode chunk key: %w", err)
 			}
 			currChunkNum = cNum
-			rec, err = unmarshalChunkValue(iter.Value())
+			rec, err = unmarshalChunkValueWithCap(iter.Value(), len(unpersisted))
 			if err != nil {
 				return keyProcessResult{}, marshalBuf, fmt.Errorf("failed to unmarshal chunk value: %w", err)
 			}
@@ -496,11 +601,14 @@ func (idx *KVIndexer) processKey(
 			}
 		} else {
 			currChunkNum = unpersisted[0] / idx.chunkSize
-			rec = &chunkRecord{}
+			rec = &chunkRecord{
+				RelativeIndices: make([]uint16, 0, len(unpersisted)),
+			}
 			runningRange = newCompactRange()
 		}
 	}
 
+	writesStart := len(*writes)
 	for _, leafIdx := range unpersisted {
 		targetChunkNum := leafIdx / idx.chunkSize
 		rel := uint16(leafIdx % idx.chunkSize)
@@ -533,6 +641,11 @@ func (idx *KVIndexer) processKey(
 		key: encodeChunkKey(keyHash, currChunkNum),
 		val: marshalBuf[start:],
 	})
+	// Chunk keys encode ^currChunkNum, so reversing multi-chunk writes for a single key
+	// orders keys strictly ascending for Pebble batch insertion.
+	if len(*writes)-writesStart > 1 {
+		slices.Reverse((*writes)[writesStart:])
+	}
 
 	res.valueRoot = runningRange.root()
 	res.hasValueRoot = true
@@ -605,30 +718,137 @@ func (idx *KVIndexer) getValueRootWithIter(iter *pebble.Iterator, keyHash [sha25
 
 // GetKeyValueRoots computes the value log roots for canonical keys with >= 1 occurrences below maxInputLogSize
 // in parallel, reusing Pebble iterators across worker goroutines and performing zero storage writes.
+// Keys are hashed and partitioned into disjoint SHA-256 KeyHash buckets in parallel so each worker
+// scans its SSTable range monotonically forward.
 // Keys with zero occurrences below maxInputLogSize are omitted from the returned map.
 func (idx *KVIndexer) GetKeyValueRoots(ctx context.Context, keys []string, maxInputLogSize uint64) (map[string][sha256.Size]byte, error) {
 	if len(keys) == 0 || maxInputLogSize == 0 {
 		return make(map[string][sha256.Size]byte), nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
+	type indexedHash struct {
+		origIdx int
+		hash    [sha256.Size]byte
+	}
 	type rootEntry struct {
 		root   [sha256.Size]byte
 		exists bool
 	}
-	workers := max(1, min(idx.numWorkers, len(keys)))
-	roots := make([]rootEntry, len(keys))
-	partSize := (len(keys) + workers - 1) / workers
-	g, gCtx := errgroup.WithContext(ctx)
 
+	workers := min(max(1, min(idx.numWorkers, len(keys))), maxKVIndexerWorkers)
+	roots := make([]rootEntry, len(keys))
+
+	// Phase 1: Hash keys in parallel and partition into disjoint SHA-256 KeyHash buckets.
+	bucketBounds := make([]int, workers+1)
+	var bucketed []indexedHash
+	if workers == 1 {
+		bucketed = make([]indexedHash, len(keys))
+		for i, k := range keys {
+			if i&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			bucketed[i] = indexedHash{origIdx: i, hash: sha256KeyString(k)}
+		}
+		bucketBounds[1] = len(keys)
+	} else {
+		hashed := make([]indexedHash, len(keys))
+		workerCounts := make([][]int, workers)
+		hashPart := (len(keys) + workers - 1) / workers
+		hashWg, hashCtx := errgroup.WithContext(ctx)
+		for hw := range workers {
+			start := hw * hashPart
+			if start >= len(keys) {
+				continue
+			}
+			end := min(start+hashPart, len(keys))
+			counts := make([]int, workers)
+			workerCounts[hw] = counts
+			hashWg.Go(func() error {
+				for i := start; i < end; i++ {
+					if (i-start)&4095 == 0 {
+						if err := hashCtx.Err(); err != nil {
+							return err
+						}
+					}
+					h := sha256KeyString(keys[i])
+					hashed[i] = indexedHash{origIdx: i, hash: h}
+					b := (int(h[0]) * workers) >> 8
+					counts[b]++
+				}
+				return nil
+			})
+		}
+		if err := hashWg.Wait(); err != nil {
+			return nil, err
+		}
+
+		workerOffsets := make([][]int, workers)
+		for hw := range workers {
+			if workerCounts[hw] != nil {
+				workerOffsets[hw] = make([]int, workers)
+			}
+		}
+		offset := 0
+		for b := range workers {
+			bucketBounds[b] = offset
+			for hw := range workers {
+				if workerCounts[hw] != nil {
+					workerOffsets[hw][b] = offset
+					offset += workerCounts[hw][b]
+				}
+			}
+		}
+		bucketBounds[workers] = offset
+
+		bucketed = make([]indexedHash, len(keys))
+		var scatterWg errgroup.Group
+		for hw := range workers {
+			start := hw * hashPart
+			if start >= len(keys) {
+				continue
+			}
+			end := min(start+hashPart, len(keys))
+			offs := workerOffsets[hw]
+			scatterWg.Go(func() error {
+				for i := start; i < end; i++ {
+					b := (int(hashed[i].hash[0]) * workers) >> 8
+					bucketed[offs[b]] = hashed[i]
+					offs[b]++
+				}
+				return nil
+			})
+		}
+		_ = scatterWg.Wait()
+	}
+
+	// Phase 2: Each worker sorts its disjoint KeyHash bucket and scans SSTables monotonically forward.
+	// GetKeyValueRoots is invoked during recovery replay where queried keys were already indexed in Pebble,
+	// so nil IterOptions skips L6 Bloom filter lookups when nearly all keys exist.
+	g, gCtx := errgroup.WithContext(ctx)
 	for w := range workers {
-		start := w * partSize
-		if start >= len(keys) {
+		bStart := bucketBounds[w]
+		bEnd := bucketBounds[w+1]
+		if bStart >= bEnd {
 			continue
 		}
-		end := min(start+partSize, len(keys))
+		bucket := bucketed[bStart:bEnd]
 
 		g.Go(func() (retErr error) {
-			iter, err := idx.db.newIter()
+			if err := gCtx.Err(); err != nil {
+				return err
+			}
+			if len(bucket) > 1 {
+				slices.SortFunc(bucket, func(a, b indexedHash) int {
+					return compareKeyHash(a.hash, b.hash)
+				})
+			}
+
+			iter, err := idx.db.newIterWithOpts(nil)
 			if err != nil {
 				return fmt.Errorf("failed to create iterator: %w", err)
 			}
@@ -638,15 +858,15 @@ func (idx *KVIndexer) GetKeyValueRoots(ctx context.Context, keys []string, maxIn
 				}
 			}()
 
-			for i := start; i < end; i++ {
+			for i := range bucket {
 				if err := gCtx.Err(); err != nil {
 					return err
 				}
-				vr, exists, err := idx.getValueRootWithIter(iter.Iterator, sha256.Sum256([]byte(keys[i])), maxInputLogSize)
+				vr, exists, err := idx.getValueRootWithIter(iter.Iterator, bucket[i].hash, maxInputLogSize)
 				if err != nil {
 					return err
 				}
-				roots[i] = rootEntry{root: vr, exists: exists}
+				roots[bucket[i].origIdx] = rootEntry{root: vr, exists: exists}
 			}
 			return nil
 		})

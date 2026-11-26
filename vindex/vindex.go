@@ -87,18 +87,22 @@ type ServeOptions struct {
 // TuningOptions configures optional indexing, batching, caching, and concurrency parameters.
 // Zero values select automatic defaults.
 type TuningOptions struct {
-	PollInterval             time.Duration
-	ChunkSize                uint64
-	CommitBatchSize          uint64
-	CoarseCheckpointInterval uint64
-	BackfillMaxPendingKeys   uint64
-	Workers                  int
-	KVIndexerWorkers         int
-	FetchWorkers             int
-	FetchBatchBundles        int
-	DBCacheSizeMB            int
-	DBMaxOpenFiles           int
-	DisableReaper            bool
+	PollInterval               time.Duration
+	ChunkSize                  uint64
+	CommitBatchSize            uint64
+	CoarseCheckpointInterval   uint64
+	BackfillMaxPendingKeys     uint64
+	Workers                    int
+	KVIndexerWorkers           int
+	KVChunkCacheSize           int
+	FetchWorkers               int
+	FetchBatchBundles          int
+	DBCacheSizeMB              int
+	DBMemTableSizeMB           int
+	DBL0CompactionThreshold    int
+	DBMaxConcurrentCompactions int
+	DBMaxOpenFiles             int
+	DisableReaper              bool
 }
 
 type engineOptions struct {
@@ -471,9 +475,12 @@ func New(storage StorageConfig, outSigner note.Signer, opts ...Option) (_ *Engin
 	}()
 
 	db, err := kvstore.Open(dbPath, &kvstore.Options{
-		CacheSizeMB:  o.tuning.DBCacheSizeMB,
-		MaxOpenFiles: o.tuning.DBMaxOpenFiles,
-		ChunkSize:    o.tuning.ChunkSize,
+		CacheSizeMB:              o.tuning.DBCacheSizeMB,
+		MemTableSizeMB:           o.tuning.DBMemTableSizeMB,
+		L0CompactionThreshold:    o.tuning.DBL0CompactionThreshold,
+		MaxConcurrentCompactions: o.tuning.DBMaxConcurrentCompactions,
+		MaxOpenFiles:             o.tuning.DBMaxOpenFiles,
+		ChunkSize:                o.tuning.ChunkSize,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to open KV store at %q: %w", dbPath, err)
@@ -499,9 +506,13 @@ func New(storage StorageConfig, outSigner note.Signer, opts ...Option) (_ *Engin
 	}
 	e.mptMgr = mptMgr
 
-	cache, err := ingest.NewManagedTileCache(tileCacheDir, 0)
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize tile cache at %q: %w", tileCacheDir, err)
+	var cache ingest.TileCache
+	if tileCacheDir != "" {
+		c, cErr := ingest.NewManagedTileCache(tileCacheDir, 0)
+		if cErr != nil {
+			return nil, fmt.Errorf("failed to initialize tile cache at %q: %w", tileCacheDir, cErr)
+		}
+		cache = c
 	}
 
 	indexer := kvstore.NewKVIndexer(db)
@@ -509,6 +520,9 @@ func New(storage StorageConfig, outSigner note.Signer, opts ...Option) (_ *Engin
 		indexer.SetNumWorkers(o.tuning.KVIndexerWorkers)
 	} else if o.tuning.Workers == 1 {
 		indexer.SetNumWorkers(1)
+	}
+	if o.tuning.KVChunkCacheSize > 0 {
+		indexer.SetMaxCacheKeys(o.tuning.KVChunkCacheSize)
 	}
 
 	posixLog, err := tree.NewPOSIXOutputLog(context.Background(), outLogDir, outSigner, posixOpts...)
@@ -547,7 +561,7 @@ func New(storage StorageConfig, outSigner note.Signer, opts ...Option) (_ *Engin
 	})
 	e.server.SetBackend(mptMgr, pub, e.coord.ReadinessCheck)
 
-	if !o.tuning.DisableReaper {
+	if !o.tuning.DisableReaper && cache != nil {
 		e.reaper = ingest.NewTileReaper(e.coord.SafeWatermark, cache)
 	}
 	return e, nil
