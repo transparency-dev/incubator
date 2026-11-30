@@ -32,7 +32,7 @@ func testBatchRoot(leaves [][]byte) [sha256.Size]byte {
 	for i, l := range leaves {
 		hashes[i] = wire.LeafHash(l)
 	}
-	return testBatchRootHashes(hashes)
+	return wire.ValueLogRoot(uint64(len(leaves)), testBatchRootHashes(hashes))
 }
 
 func testBatchRootHashes(hashes [][sha256.Size]byte) [sha256.Size]byte {

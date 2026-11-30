@@ -67,9 +67,9 @@ func (cr *compactRange) root() [sha256.Size]byte {
 		return wire.EmptyRoot()
 	}
 	ln := len(cr.Hashes)
-	root := cr.Hashes[ln-1]
+	mth := cr.Hashes[ln-1]
 	for i := ln - 2; i >= 0; i-- {
-		root = wire.InteriorHash(cr.Hashes[i], root)
+		mth = wire.InteriorHash(cr.Hashes[i], mth)
 	}
-	return root
+	return wire.ValueLogRoot(cr.Preceding, mth)
 }

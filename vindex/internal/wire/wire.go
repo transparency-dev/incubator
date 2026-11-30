@@ -691,8 +691,18 @@ func InteriorHash(left, right [sha256.Size]byte) [sha256.Size]byte {
 	return sha256.Sum256(b[:])
 }
 
-// ComputeValueLogRoot reconstructs the RFC 6962 value log root from a preceding compact range
-// and a slice of strictly ascending uint64 leaf indices.
+// ValueLogRoot computes the count-bound value log root commitment:
+// SHA256(0x02 || uint64_be(count) || mth).
+func ValueLogRoot(count uint64, mth [sha256.Size]byte) [sha256.Size]byte {
+	var b [1 + 8 + sha256.Size]byte
+	b[0] = 0x02
+	binary.BigEndian.PutUint64(b[1:9], count)
+	copy(b[9:], mth[:])
+	return sha256.Sum256(b[:])
+}
+
+// ComputeValueLogRoot reconstructs the count-bound value log root commitment from a preceding
+// compact range and a slice of strictly ascending uint64 leaf indices.
 func ComputeValueLogRoot(compactRange [][sha256.Size]byte, preceding uint64, indices []uint64) ([sha256.Size]byte, error) {
 	if len(compactRange) != bits.OnesCount64(preceding) {
 		return [sha256.Size]byte{}, fmt.Errorf("mismatched compact range: preceding=%d (popcount=%d), hashes=%d", preceding, bits.OnesCount64(preceding), len(compactRange))
@@ -757,7 +767,7 @@ func ComputeValueLogRoot(compactRange [][sha256.Size]byte, preceding uint64, ind
 	if err != nil {
 		return [sha256.Size]byte{}, err
 	}
-	var root [sha256.Size]byte
-	copy(root[:], r)
-	return root, nil
+	var mth [sha256.Size]byte
+	copy(mth[:], r)
+	return ValueLogRoot(preceding+uint64(len(indices)), mth), nil
 }

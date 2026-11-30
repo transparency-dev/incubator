@@ -36,7 +36,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 
 A verifiable index allows clients to look up which entries in an existing append-only transparency log (the _input log_) match a given search key or key prefix, without downloading the entire input log or trusting the index operator.
 
-The index operator applies a deterministic _mapping function_ to each entry in the input log to extract zero or more _canonical keys_. For each key, the index maintains an [RFC 6962][] Merkle tree (the key's _value log_) over the ascending sequence of input log _entry indices_ at which that key appeared. The 32-byte roots of all non-empty value logs (each a _value log root_, `value_root`) are stored in a path-compressed binary Merkle Patricia Trie (_MPT_).
+The index operator applies a deterministic _mapping function_ to each entry in the input log to extract zero or more _canonical keys_. For each key, the index maintains an [RFC 6962][] Merkle tree (the key's _value log_) over the ascending sequence of input log _entry indices_ at which that key appeared. A 32-byte count-bound commitment to each non-empty value log (each a _value log root_, `value_root`) is stored in a path-compressed binary Merkle Patricia Trie (_MPT_).
 
 Rather than signing standalone map checkpoints, the index operator publishes each _index state commitment_ (`c2sp.org/tlog-vindex-state@v1`). This binds the input log origin (`input-origin`), the indexed entry range `[from, input_size)`, the input log root hash (`input-root`), and the resulting 32-byte MPT root hash (`mpt-root`) as an entry in a [tiled transparency log][tlog-tiles] (the _output log_) witnessed according to [tlog-witness][]. Lookup clients verify query responses offline against witnessed output log checkpoints, while monitors and auditors can deterministically replay the input log to verify every state commitment in the output log.
 
@@ -74,14 +74,19 @@ When indexing an input log of tree size `input_size` from start index `from` (`0
 
 If `key` has zero occurrences in `[from, input_size)`, it MUST NOT be present in the MPT.
 
-If `key` has one or more occurrences in `[from, input_size)`, the matching input log entry indices `entry_idx` (`from <= entry_idx < input_size`) in strictly increasing order form an append-only [RFC 6962, Section 2.1][] Merkle tree (the key's _value log_), where each leaf commits to the 8-byte big-endian encoding of `entry_idx`:
+If `key` has `count >= 1` occurrences in `[from, input_size)`, the matching input log entry indices `entry_idx` (`from <= entry_idx < input_size`) in strictly increasing order form an append-only [RFC 6962, Section 2.1][] Merkle tree (the key's _value log_), where each leaf commits to the 8-byte big-endian encoding of `entry_idx`:
 
 ```
 value_log_leaf_hash(entry_idx)   = SHA-256(0x00 || uint64_be(entry_idx))
 value_log_node_hash(left, right) = SHA-256(0x01 || left || right)
 ```
 
-The 32-byte Merkle Tree Hash of this value log is the key's _value log root_, denoted `value_root`, and serves as the 32-byte value stored at `key` in the MPT.
+Let `value_mth` be the 32-byte [RFC 6962, Section 2.1][] Merkle Tree Hash of these `count` leaves. The key's 32-byte _value log root_, denoted `value_root`, binds both `count` and `value_mth` under a `0x02` domain separation byte and serves as the 32-byte value stored at `key` in the MPT:
+
+```
+value_root = value_log_root(count, value_mth)
+           = SHA-256(0x02 || uint64_be(count) || value_mth)
+```
 
 ### Merkle Patricia Trie
 
@@ -371,13 +376,13 @@ Given a canonical key `key`, an expected 32-byte value log root `value_root`, th
 
 2. Check that the first line is `c2sp.org/tlog-vindex-values@v1`, parse `preceding` from the second line, and decode the remaining lines before the empty line as 32-byte compact range hashes (checking that the number of hashes equals the number of `1` bits in the binary representation of `preceding`).
 
-3. Parse the one or more decimal input log entry indices after the empty line. Check that they are in strictly increasing order inside `[from, before)`, and that `preceding <= first_entry_idx - from` (where `first_entry_idx` is the first returned entry index).
+3. Parse the one or more decimal input log entry indices after the empty line. Check that they are in strictly increasing order inside `[from, before)`, and that `preceding <= first_entry_idx - from` (where `first_entry_idx` is the first returned entry index). Because `first_entry_idx + len(entries) <= before < 2^64`, the total leaf count `count = preceding + len(entries)` cannot overflow an unsigned 64-bit integer.
 
-4. Compute the Merkle Tree Hash of the value log from the compact range hashes (covering the `preceding` older leaves) followed by `value_log_leaf_hash(entry_idx)` for each returned `entry_idx` in order, according to [RFC 6962, Section 2.1][], and check that the resulting 32-byte root hash equals `value_root`.
+4. Compute the [RFC 6962, Section 2.1][] Merkle Tree Hash `value_mth` of the value log from the compact range hashes (covering the `preceding` older leaves) followed by `value_log_leaf_hash(entry_idx)` for each returned `entry_idx` in order, then check that `value_log_root(count, value_mth)` equals `value_root` (where `count = preceding + len(entries)`).
 
-   To compute this root directly from the compact range list (initially of leaf count `count = preceding`): for each returned `entry_idx` in order, start with `h = value_log_leaf_hash(entry_idx)`, pop the rightmost hash `left` from the list and set `h = value_log_node_hash(left, h)` for each trailing `1` bit of `count`, append `h` to the list, and increment `count` by `1`. Once all returned entry indices have been appended, fold the remaining hashes in the list from right to left using `value_log_node_hash(left, right)`.
+   To compute `value_mth` directly from the compact range list (initially of leaf count `c = preceding`): for each returned `entry_idx` in order, start with `h = value_log_leaf_hash(entry_idx)`, pop the rightmost hash `left` from the list and set `h = value_log_node_hash(left, h)` for each trailing `1` bit of `c`, append `h` to the list, and increment `c` by `1`. Once all returned entry indices have been appended, fold the remaining hashes in the list from right to left using `value_log_node_hash(left, right)` to obtain `value_mth`, and check `SHA-256(0x02 || uint64_be(c) || value_mth) == value_root`.
 
-5. If `preceding = 0`, the client has retrieved and verified all occurrences of `key` in `[from, input_size)`. If `preceding > 0` and the client wishes to fetch older pages, fold the compact range hashes from right to left using `value_log_node_hash(left, right)` to obtain the expected `value_root` for the `preceding` older leaves, set `before = first_entry_idx`, and repeat from step 1.
+5. If `preceding = 0`, the client has retrieved and verified all occurrences of `key` in `[from, input_size)`. If `preceding > 0` and the client wishes to fetch older pages, fold the compact range hashes from right to left using `value_log_node_hash(left, right)` to obtain `prev_mth`, compute the expected count-bound commitment `value_root = value_log_root(preceding, prev_mth)` for the `preceding` older leaves, set `before = first_entry_idx`, and repeat from step 1.
 
 ## Auditing the Index
 
@@ -409,7 +414,11 @@ When verifying a non-empty prefix proof, the MPT path verification step only che
 
 ### Backward pagination of value log entries
 
-A single canonical key may appear millions of times in the input log, whereas most lookup clients only need the most recent occurrences. Representing each key's occurrences as an append-only [RFC 6962][] value log and paginating backward from `before` allows the server to summarize all `preceding` older occurrences using the compact range hashes of the `preceding` older leaves. The client verifies the newest page directly against `value_root` and, if it wishes to inspect older pages, folds those same compact range hashes to obtain the exact expected `value_root` for the next backward page, requiring no Merkle consistency proofs and no additional round-trips.
+A single canonical key may appear millions of times in the input log, whereas most lookup clients only need the most recent occurrences. Representing each key's occurrences as an append-only [RFC 6962][] value log and paginating backward from `before` allows the server to summarize all `preceding` older occurrences using the compact range hashes of the `preceding` older leaves. The client verifies the newest page directly against `value_root` and, if it wishes to inspect older pages, folds those same compact range hashes and binds `preceding` to obtain the exact expected `value_root` for the next backward page, requiring no Merkle consistency proofs and no additional round-trips.
+
+### Count-bound value log roots
+
+A bare [RFC 6962][] Merkle Tree Hash does not uniquely commit to the leaf count when verifying partial ranges against unexpanded compact range hashes: two different `preceding` values sharing the same popcount and right-spine merge shape (for example, `1` and `2^20` before a single trailing leaf) fold to the identical Merkle Tree Hash. Wrapping `(count, value_mth)` in `SHA-256(0x02 || uint64_be(count) || value_mth)` binds the exact leaf count into `mpt_root`, preventing `/values` `preceding` count spoofing and allowing `mpt_root` to directly authenticate compact-range snapshots without an external signature. Hashing `(count, value_mth)` down to 32 bytes rather than storing a 40-byte `(count, value_mth)` pair directly in the MPT avoids adding 8 bytes per key to MPT storage and non-membership proofs while keeping `/keys` responses compact; stateful monitors only require `value_root` equality to skip unchanged keys.
 
 ## Design Log
 

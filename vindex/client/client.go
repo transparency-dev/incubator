@@ -305,7 +305,7 @@ type ValuesResponse struct {
 }
 
 // NextPage folds CompactRange right-to-left when Preceding > 0, returning the next exclusive
-// upper bound (Indices[0]) and expected value log root for backward pagination.
+// upper bound (Indices[0]) and expected count-bound value log root for backward pagination.
 func (r *ValuesResponse) NextPage() (before uint64, expectedValueRoot [sha256.Size]byte, ok bool) {
 	if r == nil || r.Preceding == 0 || len(r.Indices) == 0 || len(r.CompactRange) != bits.OnesCount64(r.Preceding) {
 		return 0, [sha256.Size]byte{}, false
@@ -314,7 +314,7 @@ func (r *ValuesResponse) NextPage() (before uint64, expectedValueRoot [sha256.Si
 	for i := len(r.CompactRange) - 2; i >= 0; i-- {
 		acc = wire.InteriorHash(r.CompactRange[i], acc)
 	}
-	return r.Indices[0], acc, true
+	return r.Indices[0], wire.ValueLogRoot(r.Preceding, acc), true
 }
 
 // VerifyKeysResponse verifies a raw response body from GET <index-url>/keys?key=<target> or ?prefix=<target>.

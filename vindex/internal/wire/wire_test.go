@@ -212,6 +212,34 @@ func TestLeafAndInteriorHashMatchRFC6962(t *testing.T) {
 	if root2 != rootFromCompactRange {
 		t.Fatalf("root2 %x != rootFromCompactRange %x", root2, rootFromCompactRange)
 	}
+
+	// Verify count binding: SHA-256(0x02 || uint64_be(count) || mth).
+	h1 := LeafHash(b1[:])
+	wantMTH := InteriorHash(h0, h1)
+	if root2 == wantMTH {
+		t.Fatal("ValueLogRoot must be domain-separated from bare RFC 6962 MTH")
+	}
+	var preimage [1 + 8 + sha256.Size]byte
+	preimage[0] = 0x02
+	binary.BigEndian.PutUint64(preimage[1:9], 2)
+	copy(preimage[9:], wantMTH[:])
+	if want := sha256.Sum256(preimage[:]); root2 != want {
+		t.Fatalf("root2 = %x, want count-bound commitment %x", root2, want)
+	}
+
+	// Same compact range hash and trailing leaf with different preceding counts
+	// sharing popcount=1 (1 vs 1<<20) must produce distinct value_root commitments.
+	spoofSmall, err := ComputeValueLogRoot([][32]byte{h0}, 1, []uint64{1<<20 + 5})
+	if err != nil {
+		t.Fatalf("ComputeValueLogRoot(preceding=1) failed: %v", err)
+	}
+	spoofLarge, err := ComputeValueLogRoot([][32]byte{h0}, 1<<20, []uint64{1<<20 + 5})
+	if err != nil {
+		t.Fatalf("ComputeValueLogRoot(preceding=1<<20) failed: %v", err)
+	}
+	if spoofSmall == spoofLarge {
+		t.Fatal("expected distinct value_root for preceding=1 vs preceding=1<<20 with identical compact range")
+	}
 }
 
 func TestPackageDependencyBoundaries(t *testing.T) {
