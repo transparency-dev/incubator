@@ -1018,6 +1018,283 @@
         },
         "overrides": []
       }
+    },
+    {
+      "type": "row",
+      "collapsed": false,
+      "title": "Hardware \u0026 Resource Pressure",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 53
+      },
+      "id": 600,
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "id": 21,
+      "targets": [
+        {
+          "expr": "vindex_host_memory_total_bytes{job=\"vindexd\"}",
+          "legendFormat": "Host RAM Total",
+          "refId": "A"
+        },
+        {
+          "expr": "vindex_host_memory_available_bytes{job=\"vindexd\"}",
+          "legendFormat": "Host RAM Available",
+          "refId": "B"
+        },
+        {
+          "expr": "process_resident_memory_bytes{job=\"vindexd\"}",
+          "legendFormat": "Process RSS",
+          "refId": "C"
+        },
+        {
+          "expr": "vindex_process_rss_anon_bytes{job=\"vindexd\"}",
+          "legendFormat": "RSS Anon (MPT/Go)",
+          "refId": "D"
+        },
+        {
+          "expr": "vindex_process_rss_file_bytes{job=\"vindexd\"}",
+          "legendFormat": "RSS File (Page Cache)",
+          "refId": "E"
+        },
+        {
+          "expr": "vindex_process_swap_bytes{job=\"vindexd\"}",
+          "legendFormat": "Process Swap (VmSwap)",
+          "refId": "F"
+        }
+      ],
+      "title": "Memory, Swap \u0026 Host RAM Headroom",
+      "transparent": false,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 54
+      },
+      "repeatDirection": "h",
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {}
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 22,
+      "targets": [
+        {
+          "expr": "rate(vindex_memory_psi_some_seconds_total{job=\"vindexd\"}[5m])",
+          "legendFormat": "Memory PSI Some",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(vindex_memory_psi_full_seconds_total{job=\"vindexd\"}[5m])",
+          "legendFormat": "Memory PSI Full",
+          "refId": "B"
+        },
+        {
+          "expr": "rate(vindex_io_psi_some_seconds_total{job=\"vindexd\"}[5m])",
+          "legendFormat": "I/O PSI Some",
+          "refId": "C"
+        },
+        {
+          "expr": "rate(vindex_io_psi_full_seconds_total{job=\"vindexd\"}[5m])",
+          "legendFormat": "I/O PSI Full",
+          "refId": "D"
+        },
+        {
+          "expr": "rate(vindex_cpu_psi_some_seconds_total{job=\"vindexd\"}[5m])",
+          "legendFormat": "CPU PSI Some",
+          "refId": "E"
+        }
+      ],
+      "title": "Linux PSI Stall Fraction (Memory / I/O / CPU)",
+      "transparent": false,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 54
+      },
+      "repeatDirection": "h",
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {}
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 23,
+      "targets": [
+        {
+          "expr": "rate(vindex_process_io_read_bytes_total{job=\"vindexd\"}[1m])",
+          "legendFormat": "Disk Read Bytes/s",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(vindex_process_io_write_bytes_total{job=\"vindexd\"}[1m])",
+          "legendFormat": "Disk Write Bytes/s",
+          "refId": "B"
+        }
+      ],
+      "title": "Process Physical Disk I/O",
+      "transparent": false,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 62
+      },
+      "repeatDirection": "h",
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "custom": {}
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 24,
+      "targets": [
+        {
+          "expr": "rate(vindex_process_major_page_faults_total{job=\"vindexd\"}[1m])",
+          "legendFormat": "Major Page Faults / sec",
+          "refId": "A"
+        }
+      ],
+      "title": "Major Page Fault Rate",
+      "transparent": false,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 62
+      },
+      "repeatDirection": "h",
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {}
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 25,
+      "targets": [
+        {
+          "expr": "rate(process_cpu_seconds_total{job=\"vindexd\"}[1m]) / vindex_host_cpus{job=\"vindexd\"}",
+          "legendFormat": "Process CPU / Host CPUs",
+          "refId": "A"
+        }
+      ],
+      "title": "CPU Utilization (% of Host CPUs)",
+      "transparent": false,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 62
+      },
+      "repeatDirection": "h",
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {}
+        },
+        "overrides": []
+      }
     }
   ],
   "templating": {},
