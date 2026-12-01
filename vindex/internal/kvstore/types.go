@@ -56,9 +56,12 @@ var (
 
 // Options configures a Pebble-backed kvstore.DB without exposing Pebble types outside kvstore.
 type Options struct {
-	CacheSizeMB  int
-	MaxOpenFiles int
-	ChunkSize    uint64
+	CacheSizeMB              int
+	MemTableSizeMB           int
+	L0CompactionThreshold    int
+	MaxConcurrentCompactions int
+	MaxOpenFiles             int
+	ChunkSize                uint64
 }
 
 // chunkRecord represents the deserialized content of a KV chunk value.

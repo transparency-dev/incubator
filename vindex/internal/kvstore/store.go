@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -143,18 +144,45 @@ func (d *DB) maxChunksPerRequest() int {
 	return defaultMaxChunksPerRequest
 }
 
+// defaultIterOpts opts into L6 table Bloom filters on SeekPrefixGE.
+// Pebble places the bottommost LSM level at L6 and skips L6 filters by default
+// when IterOptions is nil; enabling UseL6Filters avoids 4 KiB data-block reads
+// on absent/ephemeral keys once the index compacts into L6.
+var defaultIterOpts = &pebble.IterOptions{
+	UseL6Filters: true,
+}
+
 func buildPebbleOptions(dir string, opts *Options) (*pebble.Options, *pebble.Cache, string) {
 	cacheBytes := int64(512 << 20)
+	memTableBytes := uint64(128 << 20)
+	l0Compaction := 8
+	maxCompactions := 8
 	var maxOpenFiles int
 	inMem := dir == "" || dir == ":memory:"
 	if opts != nil {
 		if opts.CacheSizeMB > 0 {
-			cacheBytes = int64(opts.CacheSizeMB) << 20
+			cacheBytes = min(int64(opts.CacheSizeMB), math.MaxInt64>>20) << 20
+		}
+		if opts.MemTableSizeMB > 0 {
+			memTableBytes = min(uint64(opts.MemTableSizeMB), math.MaxUint64>>20) << 20
+		}
+		if opts.L0CompactionThreshold > 0 {
+			l0Compaction = opts.L0CompactionThreshold
+		}
+		if opts.MaxConcurrentCompactions > 0 {
+			maxCompactions = opts.MaxConcurrentCompactions
 		}
 		maxOpenFiles = opts.MaxOpenFiles
 	}
 	if maxOpenFiles <= 0 {
 		maxOpenFiles = autoTuneMaxOpenFiles()
+	}
+
+	l0Stop := 32
+	if l0Compaction > math.MaxInt/4 {
+		l0Stop = math.MaxInt
+	} else if l0Compaction*4 > l0Stop {
+		l0Stop = l0Compaction * 4
 	}
 
 	bf := bloom.FilterPolicy(10)
@@ -163,11 +191,11 @@ func buildPebbleOptions(dir string, opts *Options) (*pebble.Options, *pebble.Cac
 		Comparer:                    chunkComparer,
 		Filters:                     map[string]pebble.FilterPolicy{bf.Name(): bf},
 		Cache:                       allocatedCache,
-		MemTableSize:                128 << 20,
+		MemTableSize:                memTableBytes,
 		MemTableStopWritesThreshold: 8,
-		L0CompactionThreshold:       8,
-		L0StopWritesThreshold:       32,
-		MaxConcurrentCompactions:    func() int { return 8 },
+		L0CompactionThreshold:       l0Compaction,
+		L0StopWritesThreshold:       l0Stop,
+		MaxConcurrentCompactions:    func() int { return maxCompactions },
 		MaxOpenFiles:                maxOpenFiles,
 		Levels:                      make([]pebble.LevelOptions, 7),
 	}
@@ -288,12 +316,16 @@ func (d *DB) Apply(b *Batch, sync bool) error {
 }
 
 func (d *DB) newIter() (*dbIter, error) {
+	return d.newIterWithOpts(defaultIterOpts)
+}
+
+func (d *DB) newIterWithOpts(opts *pebble.IterOptions) (*dbIter, error) {
 	d.closeMu.RLock()
 	if d.closed {
 		d.closeMu.RUnlock()
 		return nil, ErrClosed
 	}
-	iter, err := d.db.NewIter(nil)
+	iter, err := d.db.NewIter(opts)
 	if err != nil {
 		d.closeMu.RUnlock()
 		return nil, err

@@ -68,7 +68,7 @@ func run(ctx context.Context, args []string, onInit func(*auditor.Verifier)) (re
 	wasmPath := fs.String("wasm_path", "", "Path to compiled MapFn WASM binary (required).")
 	wasmWorkers := fs.Int("wasm_workers", 0, "Number of concurrent WASM worker instances (0 = auto).")
 	fetchWorkers := fs.Int("fetch_workers", 0, "Number of concurrent tile fetch workers (0 = auto).")
-	commitBatchSize := fs.Uint64("commit_batch_size", 0, "Number of leaves accumulated per batch commit (0 = default 4096).")
+	commitBatchSize := fs.Uint64("commit_batch_size", 0, "Number of leaves accumulated per batch commit (0 = default 16384).")
 	pollInterval := fs.Duration("poll_interval", 0, "Polling interval for new Output Log checkpoints (0 = default 10s).")
 	dbCacheSizeMB := fs.Int("db_cache_size_mb", 0, "Pebble block cache size in megabytes (0 = default 512).")
 	dbMaxOpenFiles := fs.Int("db_max_open_files", 0, "Maximum open files for Pebble DB (0 = auto).")

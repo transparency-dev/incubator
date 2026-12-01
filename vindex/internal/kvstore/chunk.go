@@ -68,6 +68,10 @@ func appendChunkValue(dst []byte, rec *chunkRecord) []byte {
 
 // unmarshalChunkValue deserializes a chunkRecord from uniform delimitless binary format.
 func unmarshalChunkValue(data []byte) (*chunkRecord, error) {
+	return unmarshalChunkValueWithCap(data, 0)
+}
+
+func unmarshalChunkValueWithCap(data []byte, extraIndicesCap int) (*chunkRecord, error) {
 	if len(data) < 8 {
 		return nil, fmt.Errorf("%w: chunk value too short (%d bytes)", errInvalidValue, len(data))
 	}
@@ -94,8 +98,8 @@ func unmarshalChunkValue(data []byte) (*chunkRecord, error) {
 	}
 
 	var indices []uint16
-	if numIndices > 0 {
-		indices = make([]uint16, numIndices)
+	if numIndices > 0 || extraIndicesCap > 0 {
+		indices = make([]uint16, numIndices, numIndices+max(0, extraIndicesCap))
 		offset := hashesEnd
 		for i := range numIndices {
 			idx := binary.BigEndian.Uint16(data[offset : offset+2])

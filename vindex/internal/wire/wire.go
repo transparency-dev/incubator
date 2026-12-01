@@ -78,6 +78,21 @@ func ValidateCanonicalKey(key []byte) error {
 	return nil
 }
 
+// ValidateCanonicalKeyString checks that key is between 1 and 1024 printable ASCII bytes (0x21..0x7E)
+// without converting the string to a byte slice.
+func ValidateCanonicalKeyString(key string) error {
+	if len(key) == 0 || len(key) > 1024 {
+		return fmt.Errorf("invalid canonical key length %d: must be 1..1024 bytes", len(key))
+	}
+	for i := 0; i < len(key); i++ {
+		b := key[i]
+		if b < 0x21 || b > 0x7E {
+			return fmt.Errorf("invalid canonical key byte 0x%02x: must be printable ASCII 0x21..0x7E", b)
+		}
+	}
+	return nil
+}
+
 // ValidateInputOrigin checks that origin is a non-empty printable ASCII string in 0x20..0x7E
 // with no leading or trailing spaces.
 func ValidateInputOrigin(origin string) error {

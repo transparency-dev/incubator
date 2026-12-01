@@ -125,10 +125,15 @@ func run(ctx context.Context, args []string, onStarted func(listenAddr, metricsA
 
 	wasmPath := fs.String("wasm_path", "", "Path to compiled MapFn WASM binary (required).")
 	fs.IntVar(&tuning.Workers, "wasm_workers", 0, "Number of concurrent WASM worker instances (0 = auto).")
+	fs.IntVar(&tuning.KVIndexerWorkers, "kv_indexer_workers", 0, "Number of concurrent KVIndexer workers per slab (0 = auto).")
+	fs.IntVar(&tuning.KVChunkCacheSize, "kv_chunk_cache_size", 0, "Per-generation active chunk cache capacity in keys (0 = default 262144).")
 	fs.IntVar(&tuning.FetchWorkers, "fetch_workers", 0, "Number of concurrent tile fetch workers (0 = auto).")
-	fs.Uint64Var(&tuning.CommitBatchSize, "commit_batch_size", 0, "Number of leaves accumulated per batch commit (0 = default 4096).")
+	fs.Uint64Var(&tuning.CommitBatchSize, "commit_batch_size", 0, "Number of leaves accumulated per batch commit (0 = default 16384).")
 	fs.DurationVar(&tuning.PollInterval, "poll_interval", 0, "Ingestion polling interval (0 = default 10s).")
 	fs.IntVar(&tuning.DBCacheSizeMB, "db_cache_size_mb", 0, "Pebble block cache size in megabytes (0 = default 512).")
+	fs.IntVar(&tuning.DBMemTableSizeMB, "db_memtable_size_mb", 0, "Pebble memtable size in megabytes (0 = default 128).")
+	fs.IntVar(&tuning.DBL0CompactionThreshold, "db_l0_compaction_threshold", 0, "Pebble L0 read-amplification compaction threshold (0 = default 8).")
+	fs.IntVar(&tuning.DBMaxConcurrentCompactions, "db_max_concurrent_compactions", 0, "Maximum concurrent Pebble compactions (0 = default 8).")
 	fs.IntVar(&tuning.DBMaxOpenFiles, "db_max_open_files", 0, "Maximum open files for Pebble DB (0 = auto).")
 
 	listenAddr := fs.String("listen_addr", ":8080", "Public HTTP Read Server address.")
