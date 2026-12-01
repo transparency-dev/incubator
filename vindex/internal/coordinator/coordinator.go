@@ -795,24 +795,23 @@ func (c *Coordinator) indexToTarget(ctx context.Context, startLogSize uint64, ta
 		if len(modifiedValueRoots) == 0 && checkpointSize <= lastCheckpointLeaf {
 			return nil
 		}
-		if err := c.db.Sync(); err != nil {
-			return fmt.Errorf("genesis flush db.Sync error: %w", err)
-		}
-		if len(modifiedValueRoots) > 0 {
-			if err := c.mptMgr.SetKeyBatch(modifiedValueRoots); err != nil {
-				return fmt.Errorf("genesis mpt.SetKeyBatch error: %w", err)
-			}
-		}
 		if checkpointSize > math.MaxInt64 {
 			return fmt.Errorf("%w: checkpoint size %d overflows int64 MPT version", errInvariantViolation, checkpointSize)
 		}
-		if _, err := c.mptMgr.Snap(int64(checkpointSize)); err != nil {
-			return fmt.Errorf("genesis mpt.Snap error: %w", err)
+		if err := c.db.Sync(); err != nil {
+			return fmt.Errorf("genesis flush db.Sync error: %w", err)
 		}
-		if err := c.mptMgr.Persist(); err != nil {
-			return fmt.Errorf("genesis mpt.Persist error: %w", err)
+		batch, err := mpt.PrepareBatch(modifiedValueRoots)
+		if err != nil {
+			return fmt.Errorf("genesis mpt.PrepareBatch error: %w", err)
 		}
-		clear(modifiedValueRoots)
+		// Reallocate rather than clear(modifiedValueRoots): clear() retains peak map buckets
+		// permanently in Go heap, and dropping the old map before CommitBatchAndPersist lets GC
+		// reclaim multi-GB map buckets prior to mutating and syncing the MPT.
+		modifiedValueRoots = make(map[string][sha256.Size]byte)
+		if _, err := c.mptMgr.CommitBatchAndPersist(batch, int64(checkpointSize), nil); err != nil {
+			return fmt.Errorf("genesis mpt.CommitBatchAndPersist error: %w", err)
+		}
 		leavesSinceCheckpoint = 0
 		lastCheckpointLeaf = checkpointSize
 		return nil

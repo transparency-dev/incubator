@@ -821,3 +821,111 @@ func TestManager_ProveAfterCloseFailsCleanly(t *testing.T) {
 		t.Fatalf("ProveKey after Close err = %v, want torchmpt.ErrModifiedTree", err)
 	}
 }
+
+func makeSkewedReversedDNSMutations(n int) map[string][sha256.Size]byte {
+	tlds := [10]string{
+		"com.", "com.", "com.", "com.", "com.", "com.", // 60% com. skew matching CT logs
+		"net.", "net.", "org.", "io.",
+	}
+	m := make(map[string][sha256.Size]byte, n)
+	for i := range n {
+		tld := tlds[i%len(tlds)]
+		// Mix shared registrable domains, wildcards, and variable-depth subdomains.
+		k := fmt.Sprintf("%sdomain-%05d.sub-%03d.host-%06d.", tld, (i*2654435761)%65536, i%251, i)
+		var v [sha256.Size]byte
+		binary.BigEndian.PutUint64(v[:8], uint64(i+1))
+		m[k] = v
+	}
+	return m
+}
+
+func TestPrepareBatch_ParallelSampleSortMatchesTorchwoodOrder(t *testing.T) {
+	mutations := makeSkewedReversedDNSMutations(20_000)
+	// Inject prefix-extension, 1-byte, wildcard, and 1024-byte boundary keys.
+	mutations["!"] = sha256.Sum256([]byte("min"))
+	mutations["~"] = sha256.Sum256([]byte("max"))
+	mutations["com.example"] = sha256.Sum256([]byte("short"))
+	mutations["com.example."] = sha256.Sum256([]byte("dot"))
+	mutations["com.example.*."] = sha256.Sum256([]byte("wild"))
+	mutations[strings.Repeat("a", MaxKeyLen)] = sha256.Sum256([]byte("max-len"))
+
+	batch, err := PrepareBatch(mutations)
+	if err != nil {
+		t.Fatalf("PrepareBatch failed: %v", err)
+	}
+	if len(batch.changes) != len(mutations) {
+		t.Fatalf("len(batch.changes) = %d, want %d", len(batch.changes), len(mutations))
+	}
+
+	for i := range batch.changes {
+		kv := batch.changes[i]
+		wantVal, ok := mutations[string(kv.Key)]
+		if !ok {
+			t.Fatalf("unexpected key %q at index %d", kv.Key, i)
+		}
+		if !bytes.Equal(kv.Val, wantVal[:]) {
+			t.Fatalf("value mismatch for key %q: got %x, want %x", kv.Key, kv.Val, wantVal)
+		}
+		if i > 0 && batch.changes[i-1].CompareKey(kv) >= 0 {
+			t.Fatalf("out-of-order keys at %d according to torchmpt.KeyVal.CompareKey: %q >= %q",
+				i, batch.changes[i-1].Key, kv.Key)
+		}
+	}
+
+	// Verify tree commitment accepts the parallel-sorted batch without error.
+	mgr := NewMem()
+	root, err := mgr.CommitBatchAndPersist(batch, 20_006, nil)
+	if err != nil || root == emptyMPTHash {
+		t.Fatalf("CommitBatchAndPersist failed: root=%x err=%v", root, err)
+	}
+
+	// Exercise prepareBatchParallel directly across worker counts (including worker clamping
+	// and sequential fallback) so CI covers the parallel path even when GOMAXPROCS=1.
+	smallMutations := makeSkewedReversedDNSMutations(500)
+	for _, tc := range []struct {
+		name    string
+		m       map[string][sha256.Size]byte
+		workers int
+	}{
+		{name: "small_fallback_workers_1", m: smallMutations, workers: 1},
+		{name: "small_clamped_workers_64", m: smallMutations, workers: 64},
+		{name: "medium_workers_4", m: mutations, workers: 4},
+		{name: "medium_workers_64", m: mutations, workers: 64},
+		{name: "over_max_workers_128", m: mutations, workers: 128},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, bErr := prepareBatchParallel(tc.m, len(tc.m), tc.workers)
+			if bErr != nil {
+				t.Fatalf("prepareBatchParallel(n=%d, w=%d) failed: %v", len(tc.m), tc.workers, bErr)
+			}
+			if len(b.changes) != len(tc.m) {
+				t.Fatalf("len(changes) = %d, want %d", len(b.changes), len(tc.m))
+			}
+			for i := 1; i < len(b.changes); i++ {
+				if b.changes[i-1].CompareKey(b.changes[i]) >= 0 {
+					t.Fatalf("out-of-order keys at %d: %q >= %q", i, b.changes[i-1].Key, b.changes[i].Key)
+				}
+			}
+		})
+	}
+
+	// Invalid key inside a >parallelPrepareMinKeys batch must fail closed cleanly.
+	mutations["invalid key with spaces"] = sha256.Sum256([]byte("bad"))
+	if _, err := prepareBatchParallel(mutations, len(mutations), 8); err == nil {
+		t.Fatal("expected prepareBatchParallel to reject non-canonical key")
+	}
+	if _, err := PrepareBatch(mutations); err == nil {
+		t.Fatal("expected PrepareBatch to reject non-canonical key in parallel path")
+	}
+}
+
+func BenchmarkPrepareBatch_ReversedDNS_100k(b *testing.B) {
+	mutations := makeSkewedReversedDNSMutations(100_000)
+	b.ReportAllocs()
+	for b.Loop() {
+		batch, err := PrepareBatch(mutations)
+		if err != nil || len(batch.changes) != len(mutations) {
+			b.Fatalf("PrepareBatch failed: len=%d err=%v", len(batch.changes), err)
+		}
+	}
+}
