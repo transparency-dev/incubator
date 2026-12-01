@@ -27,6 +27,8 @@ import (
 	"math/bits"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/transparency-dev/formats/log"
 	f_proof "github.com/transparency-dev/formats/proof"
@@ -93,18 +95,47 @@ func ValidateCanonicalKeyString(key string) error {
 	return nil
 }
 
-// ValidateInputOrigin checks that origin is a non-empty printable ASCII string in 0x20..0x7E
-// with no leading or trailing spaces.
+// ValidateOutputOrigin checks that origin conforms to c2sp.org/tlog-checkpoint@v1.1.0 /
+// c2sp.org/tlog-cosignature@v1.1.0: non-empty valid UTF-8 of 1..255 bytes with no Unicode spaces,
+// no '+' (U+002B), and no control characters (< U+0020 or U+007F).
+func ValidateOutputOrigin(origin string) error {
+	if origin == "" {
+		return errors.New("empty output-log-origin")
+	}
+	if len(origin) > 255 {
+		return fmt.Errorf("output-log-origin length %d exceeds maximum 255 bytes", len(origin))
+	}
+	if !utf8.ValidString(origin) {
+		return fmt.Errorf("output-log-origin %q is not valid UTF-8", origin)
+	}
+	for _, r := range origin {
+		if r < 0x20 || r == 0x7F || r == '+' || unicode.IsSpace(r) {
+			return fmt.Errorf("invalid character U+%04X in output-log-origin %q", r, origin)
+		}
+	}
+	return nil
+}
+
+// ValidateInputOrigin checks that origin is a valid UTF-8 string of 1..255 bytes containing no
+// control characters (< U+0020 or U+007F), no leading or trailing space, and no Unicode whitespace
+// other than internal ASCII space (U+0020). This is a strict superset of ValidateOutputOrigin that
+// also permits legacy input log origins containing internal spaces or '+' (such as "go.sum database tree").
 func ValidateInputOrigin(origin string) error {
 	if origin == "" {
 		return errors.New("empty input-origin")
 	}
+	if len(origin) > 255 {
+		return fmt.Errorf("input-origin length %d exceeds maximum 255 bytes", len(origin))
+	}
+	if !utf8.ValidString(origin) {
+		return fmt.Errorf("input-origin %q is not valid UTF-8", origin)
+	}
 	if origin[0] == ' ' || origin[len(origin)-1] == ' ' {
 		return fmt.Errorf("input-origin %q must not have leading or trailing spaces", origin)
 	}
-	for i := 0; i < len(origin); i++ {
-		if origin[i] < 0x20 || origin[i] > 0x7E {
-			return fmt.Errorf("invalid byte 0x%02x in input-origin %q: must be printable ASCII 0x20..0x7E", origin[i], origin)
+	for _, r := range origin {
+		if r < 0x20 || r == 0x7F || (unicode.IsSpace(r) && r != ' ') {
+			return fmt.Errorf("invalid character U+%04X in input-origin %q", r, origin)
 		}
 	}
 	return nil

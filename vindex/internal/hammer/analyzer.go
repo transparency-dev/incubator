@@ -23,7 +23,10 @@ import (
 	"time"
 )
 
-const maxLatencySamples = 16384
+const (
+	maxLatencySamples   = 16384
+	maxViolationSamples = 64
+)
 
 // Stats summarizes point-in-time or full-run hammer execution metrics.
 type Stats struct {
@@ -113,7 +116,7 @@ func (a *Analyzer) RecordReadError(_ error, latency time.Duration) {
 func (a *Analyzer) RecordInvariantViolation(msg string) {
 	a.mu.Lock()
 	a.invariantViolations++
-	if len(a.violations) < 20 {
+	if len(a.violations) < maxViolationSamples {
 		a.violations = append(a.violations, msg)
 	}
 	a.mu.Unlock()

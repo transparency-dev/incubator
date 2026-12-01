@@ -87,8 +87,13 @@ func runHTTPConformanceProbes(ctx context.Context, rawBaseURL string, hc *http.C
 		{name: "keys_space_in_key", path: "/keys", rawQuery: "key=bad%20space", wantStatus: http.StatusBadRequest},
 		{name: "keys_nul_in_key", path: "/keys", rawQuery: "key=bad%00nul", wantStatus: http.StatusBadRequest},
 		{name: "keys_overlong_key", path: "/keys", rawQuery: "key=" + overlongKey, wantStatus: http.StatusBadRequest},
+		{name: "keys_literal_plus", path: "/keys", rawQuery: "key=a+b", wantStatus: http.StatusBadRequest},
+		{name: "keys_duplicate_key", path: "/keys", rawQuery: "key=a&key=b", wantStatus: http.StatusBadRequest},
+		{name: "keys_unknown_param", path: "/keys", rawQuery: "key=a&extra=1", wantStatus: http.StatusBadRequest},
+		{name: "keys_malformed_percent", path: "/keys", rawQuery: "key=%ZZ", wantStatus: http.StatusBadRequest},
 		{name: "values_missing_key", path: "/values", rawQuery: "before=1", wantStatus: http.StatusBadRequest},
 		{name: "values_missing_before", path: "/values", rawQuery: "key=alpha", wantStatus: http.StatusBadRequest},
+		{name: "values_literal_plus", path: "/values", rawQuery: "key=a+b&before=1", wantStatus: http.StatusBadRequest},
 		{name: "values_zero_before", path: "/values", rawQuery: "key=alpha&before=0", wantStatus: http.StatusBadRequest},
 		{name: "values_leading_zero_before", path: "/values", rawQuery: "key=alpha&before=01", wantStatus: http.StatusBadRequest},
 		{name: "values_future_before", path: "/values", rawQuery: "key=alpha&before=" + strconv.FormatUint(math.MaxUint64, 10), wantStatus: http.StatusServiceUnavailable},
@@ -167,7 +172,7 @@ func NewOutputLogVerifier(
 			resolvedOutOrigin = op.Origin()
 		}
 	}
-	if err := wire.ValidateInputOrigin(resolvedOutOrigin); err != nil {
+	if err := wire.ValidateOutputOrigin(resolvedOutOrigin); err != nil {
 		return nil, fmt.Errorf("invalid output_log_origin: %w", err)
 	}
 	if err := wire.ValidateInputOrigin(inOrigin); err != nil {

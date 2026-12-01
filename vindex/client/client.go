@@ -185,7 +185,7 @@ func resolveConfig(cfg Config) (Config, error) {
 			cfg.ExpectedOutputLogOrigin = op.Origin()
 		}
 	}
-	if err := wire.ValidateInputOrigin(cfg.ExpectedOutputLogOrigin); err != nil {
+	if err := wire.ValidateOutputOrigin(cfg.ExpectedOutputLogOrigin); err != nil {
 		return cfg, fmt.Errorf("%w: invalid ExpectedOutputLogOrigin: %w", ErrBadRequest, err)
 	}
 	if err := wire.ValidateInputOrigin(cfg.ExpectedInputLogOrigin); err != nil {

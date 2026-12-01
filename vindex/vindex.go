@@ -296,7 +296,7 @@ func New(storage StorageConfig, outSigner note.Signer, opts ...Option) (_ *Engin
 		return nil, errors.New("outSigner is required")
 	}
 	outOrigin := outSigner.Name()
-	if err := wire.ValidateInputOrigin(outOrigin); err != nil {
+	if err := wire.ValidateOutputOrigin(outOrigin); err != nil {
 		return nil, fmt.Errorf("invalid Output Log signer origin %q: %w", outOrigin, err)
 	}
 

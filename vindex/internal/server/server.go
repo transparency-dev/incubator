@@ -463,7 +463,8 @@ func (s *ReadServer) handleReadyz(w http.ResponseWriter, r *http.Request) {
 }
 
 // walkRFC3986Query parses rawQuery using strict RFC 3986 percent-decoding without heap map/slice allocations.
-// Unlike url.ParseQuery, it rejects malformed %-escapes, missing '=', and oversized query strings while preserving literal '+' (0x2B).
+// Unlike url.ParseQuery, it rejects malformed %-escapes, missing '=', literal '+' (clients must encode '+' as %2B),
+// and oversized query strings.
 func walkRFC3986Query(rawQuery string, visit func(name, val string) error) error {
 	if rawQuery == "" {
 		return nil
@@ -474,6 +475,9 @@ func walkRFC3986Query(rawQuery string, visit func(name, val string) error) error
 	for part := range strings.SplitSeq(rawQuery, "&") {
 		if part == "" {
 			return errors.New("empty query parameter segment")
+		}
+		if strings.ContainsRune(part, '+') {
+			return errors.New("literal '+' not allowed in query string; percent-encode as %2B")
 		}
 		rawName, rawVal, hasEq := strings.Cut(part, "=")
 		if !hasEq || rawName == "" {

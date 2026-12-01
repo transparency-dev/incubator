@@ -813,3 +813,28 @@ func TestPolicyOrigin(t *testing.T) {
 		t.Fatalf("PolicyOrigin(overriddenPol) = %q, want example.com/log2", got)
 	}
 }
+
+func TestValidateInputOriginBounds(t *testing.T) {
+	for _, good := range []string{"go.sum database tree", "example.com/log+1", "example.com/vindex-α", strings.Repeat("a", 255)} {
+		if err := ValidateInputOrigin(good); err != nil {
+			t.Fatalf("ValidateInputOrigin(%q) failed: %v", good, err)
+		}
+	}
+	for _, bad := range []string{"", " leading", "trailing ", "example.com/\tlog", "example.com/\u00a0log", "example.com/\x7flog", "\xff", strings.Repeat("a", 256)} {
+		if err := ValidateInputOrigin(bad); err == nil {
+			t.Fatalf("expected ValidateInputOrigin(%q) to fail", bad)
+		}
+	}
+
+	// Output log origins follow c2sp.org/tlog-cosignature@v1.1.0: valid UTF-8, 1..255 bytes, no spaces, '+', or control chars.
+	for _, good := range []string{"example.com/outputlog", "example.com/vindex-α", strings.Repeat("a", 255)} {
+		if err := ValidateOutputOrigin(good); err != nil {
+			t.Fatalf("ValidateOutputOrigin(%q) failed: %v", good, err)
+		}
+	}
+	for _, bad := range []string{"", "go.sum database tree", "example.com/log+1", "example.com/\tlog", "example.com/\x7flog", "\xff", strings.Repeat("a", 256)} {
+		if err := ValidateOutputOrigin(bad); err == nil {
+			t.Fatalf("expected ValidateOutputOrigin(%q) to fail", bad)
+		}
+	}
+}

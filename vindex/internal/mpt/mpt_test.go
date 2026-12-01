@@ -692,15 +692,15 @@ func TestVerify_AdversarialWireBounds(t *testing.T) {
 	val32 := sha256.Sum256([]byte("value-root"))
 	sibHash := sha256.Sum256([]byte("sibling-node"))
 
-	t.Run("reject_split_bit_8193_and_non_decreasing_split_bits_and_trailing_bytes", func(t *testing.T) {
+	t.Run("reject_split_bit_8192_and_non_decreasing_split_bits_and_trailing_bytes", func(t *testing.T) {
 		key := []byte("com.example.key")
 		leafH := testMPTLeafHash(key, val32[:])
-		forgedRoot := testMPTInnerHash(8193, sibHash, leafH)
-		var proof8193 []byte
-		proof8193 = binary.AppendUvarint(proof8193, 8193)
-		proof8193 = append(proof8193, sibHash[:]...)
-		if err := VerifyKey(forgedRoot, key, val32, true, proof8193); err == nil {
-			t.Fatal("expected VerifyKey to reject split bit 8193")
+		forgedRoot := testMPTInnerHash(8192, sibHash, leafH)
+		var proof8192 []byte
+		proof8192 = binary.AppendUvarint(proof8192, 8192)
+		proof8192 = append(proof8192, sibHash[:]...)
+		if err := VerifyKey(forgedRoot, key, val32, true, proof8192); err == nil {
+			t.Fatal("expected VerifyKey to reject split bit 8192")
 		}
 
 		// Non-decreasing split bits (10 followed by 10)
