@@ -190,7 +190,7 @@ A verifiable index exposes two HTTP GET lookup endpoints under `<index-url>`, al
 
 The endpoints defined in this section MUST NOT serve redirect (`3xx`) responses. Servers MUST respond with a "400 Bad Request" HTTP status code if a query string contains duplicate or unknown parameters, literal `+` characters (clients MUST percent-encode `+` as `%2B`), or malformed percent-encoding. If a server has not yet published its first output log checkpoint, or receives a `values` request with `before` greater than its currently indexed input log tree size, it MUST respond with a "503 Service Unavailable" HTTP status code.
 
-`<index-url>/keys` is mutable (returning the latest output log state commitment), so its HTTP headers SHOULD prevent caching beyond a few seconds. Once a server has indexed input log entries at least up to `before`, `<index-url>/values?key=<key>&before=<before>` is deterministic for a fixed server page-boundary policy, so its caching headers MAY be long-lived.
+`<index-url>/keys` is mutable (returning the latest output log state commitment), so its HTTP headers SHOULD prevent caching beyond a few seconds. Once a server has indexed input log entries at least up to `before`, `<index-url>/values?key=<key>&before=<before>` is deterministic for a fixed server page-boundary policy, so its caching headers MAY be long-lived. Clients querying `/keys` within its short cache TTL receive the same `input-size`, allowing hot-key initial `/values?key=<key>&before=<input-size>` requests to coalesce at a CDN while continuation pages (`before = prev_first_entry_idx`) align across snapshots and cache indefinitely.
 
 ### keys
 
@@ -404,11 +404,23 @@ Because every state transition of a verifiable index is committed to the output 
 
 ### Unsigned input log state in output log entries
 
-Output log entries commit to `input-origin`, `input-size`, and `input-root` directly rather than embedding a signed input log [checkpoint][]. Embedding input log signatures and checkpoint extension lines inside `state_entry` would freeze a single set of input log witness cosignatures at publish time (preventing clients with different witness policies from verifying the entry), couple `/keys` lookup clients to input log signature formats (such as [c2sp.org/static-ct-api][static-ct-api] ECDSA notes), and allow optional checkpoint extension lines to cause two indexers at the same `input_size` to produce different `state_entry` bytes. Instead, auditors verify Merkle consistency of `(input_size, input_root)` against signed input log checkpoints, and index operators retain the signed input log checkpoints out-of-band to prove input log equivocation if a conflict ever arises.
+Output log entries commit to `input-origin`, `input-size`, and `input-root` directly rather than embedding a signed input log [checkpoint][]. Embedding input log signatures and checkpoint extension lines inside `state_entry` would freeze a single set of input log witness cosignatures at publish time (preventing clients with different witness policies from verifying the entry), couple `/keys` lookup clients to input log signature formats (such as [c2sp.org/static-ct-api][static-ct-api] ECDSA notes), and allow optional checkpoint extension lines to cause two indexers at the same `input_size` to produce different `state_entry` bytes. Instead, auditors verify Merkle consistency of `(input_size, input_root)` against signed input log checkpoints; any unsubstantiated `input-root` conflict at `input_size` is attributed to the index operator unless the operator produces the retained signed input log checkpoint proving input log equivocation.
+
+### Out-of-band mapping function semantics
+
+Rather than embedding a mapping function identifier or executable digest inside `c2sp.org/tlog-vindex-state@v1`, an index's fixed parameters (`input-origin`, `from`, and its deterministic mapping function) are bound out-of-band to `<output-log-origin>` (matching how [c2sp.org/tlog-cosignature][tlog-cosignature] binds statement semantics to a cosigner name). Lookup clients cannot evaluate an opaque mapping digest at query time, and independent auditors in different languages verify against prose mapping specifications rather than executing shared bytecode.
+
+### Canonical key syntax
+
+Restricting canonical keys to `1..1024` printable ASCII bytes (`0x21..0x7E`, excluding `NUL` and whitespace) keeps `/keys` responses unambiguous space-delimited `text/plain` lines free of control-character, whitespace, and bidirectional-text footguns, guarantees that unsigned lexicographical byte order matches padded MPT bit order for single-pass sorted subtree hashing, and aligns with `filippo.io/torchwood/mpt`'s 1024-byte key limit. Mapping functions indexing arbitrary UTF-8 or binary inputs (such as URIs or digests) can apply an injective encoding such as hex, base64, or percent-encoding (escaping `%` as `%25`).
+
+### MPT wire compatibility
+
+The `0x00 || 0xFF || 0xFF...` key padding and `uvarint(len(value_root))` (`0x20`) leaf framing are retained intentionally for direct hash and wire compatibility with `filippo.io/torchwood/mpt`, even though canonical keys contain no `0x00` bytes and `value_root` is fixed at 32 bytes. The MPT specification is kept inline in this document until a second C2SP specification requires extracting it into a standalone document.
 
 ### Unpaginated prefix proofs
 
-Verifying a non-empty prefix proof requires reconstructing the Merkle hash of the matched MPT subtree from all `(key, value_root)` pairs under `<key-prefix>`. Because the subtree hash cannot be verified from a partial subset of keys without introducing interior subtree proofs, `keys?prefix=<key-prefix>` returns the complete matched key set in a single response. Servers bound response sizes by enforcing domain or prefix policies (`400 Bad Request`) and maximum matched-key limits (`413 Content Too Large`).
+Verifying a non-empty prefix proof requires reconstructing the Merkle hash of the matched MPT subtree from all `(key, value_root)` pairs under `<key-prefix>`. Because the subtree hash cannot be verified from a partial subset of keys without introducing interior subtree proofs, `keys?prefix=<key-prefix>` returns the complete matched key set in a single response. Servers bound response sizes by enforcing domain or prefix policies (`400 Bad Request`) and maximum matched-key limits (`413 Content Too Large`). Nothing in the MPT hash or leaf format precludes adding paginated range or interior-subtree lookup endpoints in a future extension without changing `mpt_root`.
 
 ### Two-sided prefix verification
 
@@ -421,10 +433,6 @@ A single canonical key may appear millions of times in the input log, whereas mo
 ### Count-bound value log roots
 
 A bare [RFC 6962][] Merkle Tree Hash does not uniquely commit to the leaf count when verifying partial ranges against unexpanded compact range hashes: two different `preceding` values sharing the same popcount and right-spine merge shape (for example, `1` and `2^20` before a single trailing leaf) fold to the identical Merkle Tree Hash. Wrapping `(count, value_mth)` in `SHA-256(0x02 || uint64_be(count) || value_mth)` binds the exact leaf count into `mpt_root`, preventing `/values` `preceding` count spoofing and allowing `mpt_root` to directly authenticate compact-range snapshots without an external signature. Hashing `(count, value_mth)` down to 32 bytes rather than storing a 40-byte `(count, value_mth)` pair directly in the MPT avoids adding 8 bytes per key to MPT storage and non-membership proofs while keeping `/keys` responses compact; stateful monitors only require `value_root` equality to skip unchanged keys.
-
-## Design Log
-
-- **Mapping function commitment (`map-fn`) shelved pre-1.0**: An in-band commitment to the mapping function inside `c2sp.org/tlog-vindex-state@v1` was considered and removed for now to keep the specification minimal, due to open questions around both **(a) encoding** (whether to commit to raw compiled bytecode such as `.wasm`, a reproducible build/provenance manifest, or a language-agnostic prose profile identifier) and **(b) verification** (lookup clients cannot verify that an opaque digest matches expected mapping semantics, while independent clean-room auditors in other languages verify prose specifications rather than executing shared bytecode). An in-band commitment can be re-added prior to 1.0 following ecosystem discussion.
 
 ## Acknowledgements
 
