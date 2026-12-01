@@ -34,6 +34,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -96,7 +97,7 @@ func mustExampleWASMHost(t *testing.T, pkg string) *vindex.WASMHost {
 			}
 			defer func() { _ = os.RemoveAll(tmpDir) }()
 
-			wasmPath := filepath.Join(tmpDir, pkg+".wasm")
+			wasmPath := filepath.Join(tmpDir, strings.ReplaceAll(pkg, "/", "-")+".wasm")
 			cmd := exec.Command("go", "build", "-trimpath", "-ldflags=-s -w -buildid=", "-buildmode=c-shared", "-o", wasmPath,
 				"github.com/transparency-dev/incubator/vindex/mapfn/examples/"+pkg)
 			cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")

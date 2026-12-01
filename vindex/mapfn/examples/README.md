@@ -20,11 +20,10 @@ These examples demonstrate how external developers can implement and compile cus
    - Normalizes domains (IDNA2008 Punycode, lowercase) into reversed-label canonical keys with a mandatory trailing dot (`com.google.mail.`, `com.google.*.`), without map-time parent expansion.
    - Emits canonical domain keys via `sdk.RegisterEmit` for direct MPT prefix/point indexing.
 
-3. **`mtc`** (`mapfn/examples/mtc`):
-   - Parses Merkle Tree Certificates (MTC) Type 1 `TBSCertificateLogEntry` ASN.1 DER leaves.
-   - Extracts Subject Common Name (CN) and Subject Alternative Names (SANs).
-   - Normalizes domains (IDNA2008 Punycode, lowercase) into reversed-label canonical keys with a mandatory trailing dot (`com.google.mail.`, `com.google.*.`), without map-time parent expansion.
-   - Emits canonical domain keys to the host runtime via `sdk.RegisterEmit`.
+3. **`mtc/v8` & `mtc/v0`** (`mapfn/examples/mtc`):
+   - `mtc/v8`: Parses `draft-ietf-plants-merkle-tree-certs-08` `MTCLogEntry` (`extensions` + Type 1 `tbs_cert_entry` contents octets).
+   - `mtc/v0`: Parses legacy Cloudflare bootstrap MTC Type 1 `TBSCertificateLogEntry` ASN.1 DER leaves.
+   - Both extract Subject Common Name (CN) and Subject Alternative Names (SANs), normalize domains (IDNA2008 Punycode, lowercase) into reversed-label canonical keys with a mandatory trailing dot (`com.google.mail.`, `com.google.*.`), and emit them via `sdk.RegisterEmit`.
 
 4. **`starter`** (`mapfn/examples/starter`):
    - Minimal boilerplate demonstrating zero-allocation leaf ingestion and key emission.
@@ -45,12 +44,13 @@ go generate ./vindex/mapfn/examples/...
 Or compile individually using standard Go flags:
 
 ```bash
-for pkg in starter sumdb ct mtc; do
+for pkg in starter sumdb ct mtc/v8 mtc/v0; do
+  name="${pkg//\//-}"
   GOOS=wasip1 GOARCH=wasm CGO_ENABLED=0 go build \
     -trimpath \
     -ldflags="-buildid=" \
     -buildmode=c-shared \
-    -o "vindex/mapfn/examples/${pkg}/${pkg}.wasm" \
+    -o "vindex/mapfn/examples/${pkg}/${name}.wasm" \
     "github.com/transparency-dev/incubator/vindex/mapfn/examples/${pkg}"
 done
 ```
