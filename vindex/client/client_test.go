@@ -952,3 +952,55 @@ func BenchmarkClient_VerifyKeysAndValues(b *testing.B) {
 		}
 	})
 }
+
+func TestClient_ValuesPruned410Gone(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, 200)
+	k := "com.example.pruned."
+	// Span two chunks (chunk 0: {10, 20}, chunk 1: 105 entries [200..304]) so Page 1 exceeds defaultLookupLimit=100
+	// and Values() issues a continuation request with before=200.
+	indices := make([]uint64, 0, 107)
+	indices = append(indices, 10, 20)
+	for i := uint64(200); i < 305; i++ {
+		indices = append(indices, i)
+	}
+	env.seed(t, 0, 400, map[string][]uint64{k: indices})
+
+	h := env.srv.Handler()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/values" && r.URL.Query().Get("before") == "200" {
+			http.Error(w, "pruned below horizon", http.StatusGone)
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	cli, err := New(ts.URL, env.keys.clientConfig(t), WithHTTPClient(ts.Client()))
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	res, err := cli.LookupKey(ctx, k)
+	if err != nil || len(res.Keys) != 1 {
+		t.Fatalf("LookupKey = (%+v, %v)", res, err)
+	}
+
+	var got []uint64
+	var gotErr error
+	for idx, vErr := range res.Keys[0].Values(ctx) {
+		if vErr != nil {
+			gotErr = vErr
+			break
+		}
+		got = append(got, idx)
+	}
+	if len(got) != 105 || got[0] != 304 || got[len(got)-1] != 200 {
+		t.Fatalf("unexpected yielded indices before 410: len=%d first=%d last=%d", len(got), got[0], got[len(got)-1])
+	}
+	if !errors.Is(gotErr, ErrPruned) {
+		t.Fatalf("expected ErrPruned on HTTP 410 Gone, got: %v", gotErr)
+	}
+	if errors.Is(gotErr, ErrVerificationFailed) {
+		t.Fatalf("HTTP 410 Gone must not be classified as ErrVerificationFailed: %v", gotErr)
+	}
+}

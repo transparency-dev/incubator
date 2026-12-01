@@ -294,7 +294,9 @@ Value log entries (input log entry indices) for a key are served at
 
 The server MAY align page boundaries with precomputed storage chunks, provided at least one entry index is returned whenever matching occurrences in `[from, before)` exist.
 
-If `<key>` is missing or is not a valid canonical key, or if `before` is missing or is not a positive ASCII decimal integer (`1 <= before < 2^64`), the server MUST respond with a "400 Bad Request" HTTP status code. Once the server has indexed input log entries at least up to `before`, if `<key>` has zero occurrences in `[from, before)`, the server MUST respond with a "404 Not Found" HTTP status code.
+If `<key>` is missing or is not a valid canonical key, or if `before` is missing or is not a positive ASCII decimal integer (`1 <= before < 2^64`), the server MUST respond with a "400 Bad Request" HTTP status code. Once the server has indexed input log entries at least up to `before`, if `<key>` has zero occurrences in `[from, before)`, the server MUST respond with a "404 Not Found" HTTP status code (unless the server responds with "410 Gone" for a pruned range as described below).
+
+In the absence of an ecosystem retention policy, a server MUST NOT prune historical value log entries. Where an ecosystem permits pruning to a horizon `P` (`from <= P <= current_input_size`, where `current_input_size` is the server's currently indexed input log tree size), the server MUST still serve `200 OK` for all `before >= P` whenever `<key>` has one or more occurrences in `[from, before)` (retaining at least each key's highest occurrence `< P` so clients can verify a gapless boundary across `P`), MAY respond with a "410 Gone" HTTP status code for `from < before < P`, and MUST continue returning `404 Not Found` for valid `1 <= before <= from`. Clients that only require occurrences at or above a retention horizon `H >= P` can stop backward pagination once a verified entry index is strictly less than `H` without issuing requests with `before < P`.
 
 ```
 c2sp.org/tlog-vindex-values@v1
@@ -374,7 +376,7 @@ To verify an exact key lookup (`GET <index-url>/keys?key=<key>`, with `target = 
 
 Given a canonical key `key`, an expected 32-byte value log root `value_root`, the start index `from`, and cursor `before` (initialized to `input_size` from the `keys` response):
 
-1. Fetch `GET <index-url>/values?key=<key>&before=<before>`.
+1. Fetch `GET <index-url>/values?key=<key>&before=<before>`. If the server responds with `404 Not Found` for a key proven present in the MPT or for a continuation page with `preceding > 0`, the client MUST treat the response as a verification failure. A `410 Gone` response indicates that the requested range has been pruned below the server's retention horizon `P`; clients enforcing a retention horizon `H >= P` MUST treat `410 Gone` for `before >= H` as an error rather than benign end-of-history.
 
 2. Check that the first line is `c2sp.org/tlog-vindex-values@v1`, parse `preceding` from the second line, and decode the remaining lines before the empty line as 32-byte compact range hashes (checking that the number of hashes equals the number of `1` bits in the binary representation of `preceding`).
 
@@ -433,6 +435,10 @@ A single canonical key may appear millions of times in the input log, whereas mo
 ### Count-bound value log roots
 
 A bare [RFC 6962][] Merkle Tree Hash does not uniquely commit to the leaf count when verifying partial ranges against unexpanded compact range hashes: two different `preceding` values sharing the same popcount and right-spine merge shape (for example, `1` and `2^20` before a single trailing leaf) fold to the identical Merkle Tree Hash. Wrapping `(count, value_mth)` in `SHA-256(0x02 || uint64_be(count) || value_mth)` binds the exact leaf count into `mpt_root`, preventing `/values` `preceding` count spoofing and allowing `mpt_root` to directly authenticate compact-range snapshots without an external signature. Hashing `(count, value_mth)` down to 32 bytes rather than storing a 40-byte `(count, value_mth)` pair directly in the MPT avoids adding 8 bytes per key to MPT storage and non-membership proofs while keeping `/keys` responses compact; stateful monitors only require `value_root` equality to skip unchanged keys.
+
+### Pruning
+
+Because advancing `from` in-place would rewrite every active key's value log and `value_root`, `from` remains immutable for the lifetime of an output log. Instead, when an input log prunes below a retention horizon `P`, an index can bound storage without rotating `<output-log-origin>`, signing keys, or witness configurations: historical value log chunks older than each key's highest occurrence `< P` can be folded into compact range hashes (returning `410 Gone` for `from < before < P`, distinct from `404 Not Found` which indicates a verification failure on an MPT-included key or promised continuation page), and historical output log entries can be pruned under [c2sp.org/tlog-tiles][tlog-tiles]. Because `value_root` binds each key's leaf count, `mpt_root` can directly authenticate a compact-range base-state snapshot at an output log entry's `input_size` (at or above `P`) for late-joining auditors; the base-state snapshot format will be specified in a follow-up once pruned deployments exercise it.
 
 ## Acknowledgements
 

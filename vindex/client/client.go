@@ -49,7 +49,10 @@ var (
 	ErrVerificationFailed = errors.New("vindex: verification failed")
 	ErrBadRequest         = errors.New("vindex: bad request")
 	ErrTooManyKeys        = errors.New("vindex: prefix matched too many keys")
-	ErrUnavailable        = errors.New("vindex: server unavailable")
+	ErrUnavailable = errors.New("vindex: server unavailable")
+	// ErrPruned is returned when /values responds with HTTP 410 Gone for a pruned range (from < before < P).
+	// Callers enforcing a retention horizon H >= P must treat ErrPruned at before >= H as an error rather than benign end-of-history.
+	ErrPruned = errors.New("vindex: requested value log range has been pruned")
 )
 
 const (
@@ -655,6 +658,9 @@ func (c *Client) fetchValuesPage(
 	if status != http.StatusOK {
 		if status == http.StatusNotFound {
 			return nil, fmt.Errorf("%w: unexpected HTTP 404 on promised value log page for key %q (before=%d)", ErrVerificationFailed, key, before)
+		}
+		if status == http.StatusGone {
+			return nil, fmt.Errorf("%w: server returned status 410 for key %q (before=%d): %s", ErrPruned, key, before, sanitizeHeaderOrBody(string(body)))
 		}
 		return nil, mapHTTPStatusError(status, retryAfter, body, false)
 	}
