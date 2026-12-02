@@ -49,7 +49,10 @@ var (
 	ErrVerificationFailed = errors.New("vindex: verification failed")
 	ErrBadRequest         = errors.New("vindex: bad request")
 	ErrTooManyKeys        = errors.New("vindex: prefix matched too many keys")
-	ErrUnavailable        = errors.New("vindex: server unavailable")
+	ErrUnavailable = errors.New("vindex: server unavailable")
+	// ErrPruned is returned when /values responds with HTTP 410 Gone for a pruned range (from < before < P).
+	// Callers enforcing a retention horizon H >= P must treat ErrPruned at before >= H as an error rather than benign end-of-history.
+	ErrPruned = errors.New("vindex: requested value log range has been pruned")
 )
 
 const (
@@ -185,7 +188,7 @@ func resolveConfig(cfg Config) (Config, error) {
 			cfg.ExpectedOutputLogOrigin = op.Origin()
 		}
 	}
-	if err := wire.ValidateInputOrigin(cfg.ExpectedOutputLogOrigin); err != nil {
+	if err := wire.ValidateOutputOrigin(cfg.ExpectedOutputLogOrigin); err != nil {
 		return cfg, fmt.Errorf("%w: invalid ExpectedOutputLogOrigin: %w", ErrBadRequest, err)
 	}
 	if err := wire.ValidateInputOrigin(cfg.ExpectedInputLogOrigin); err != nil {
@@ -305,7 +308,7 @@ type ValuesResponse struct {
 }
 
 // NextPage folds CompactRange right-to-left when Preceding > 0, returning the next exclusive
-// upper bound (Indices[0]) and expected value log root for backward pagination.
+// upper bound (Indices[0]) and expected count-bound value log root for backward pagination.
 func (r *ValuesResponse) NextPage() (before uint64, expectedValueRoot [sha256.Size]byte, ok bool) {
 	if r == nil || r.Preceding == 0 || len(r.Indices) == 0 || len(r.CompactRange) != bits.OnesCount64(r.Preceding) {
 		return 0, [sha256.Size]byte{}, false
@@ -314,7 +317,7 @@ func (r *ValuesResponse) NextPage() (before uint64, expectedValueRoot [sha256.Si
 	for i := len(r.CompactRange) - 2; i >= 0; i-- {
 		acc = wire.InteriorHash(r.CompactRange[i], acc)
 	}
-	return r.Indices[0], acc, true
+	return r.Indices[0], wire.ValueLogRoot(r.Preceding, acc), true
 }
 
 // VerifyKeysResponse verifies a raw response body from GET <index-url>/keys?key=<target> or ?prefix=<target>.
@@ -655,6 +658,9 @@ func (c *Client) fetchValuesPage(
 	if status != http.StatusOK {
 		if status == http.StatusNotFound {
 			return nil, fmt.Errorf("%w: unexpected HTTP 404 on promised value log page for key %q (before=%d)", ErrVerificationFailed, key, before)
+		}
+		if status == http.StatusGone {
+			return nil, fmt.Errorf("%w: server returned status 410 for key %q (before=%d): %s", ErrPruned, key, before, sanitizeHeaderOrBody(string(body)))
 		}
 		return nil, mapHTTPStatusError(status, retryAfter, body, false)
 	}

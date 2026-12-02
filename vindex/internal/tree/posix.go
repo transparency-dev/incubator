@@ -159,7 +159,7 @@ func NewPOSIXOutputLog(ctx context.Context, storageDir string, signer note.Signe
 	} else if cfg.origin != signer.Name() {
 		return nil, fmt.Errorf("configured origin %q does not match signer name %q", cfg.origin, signer.Name())
 	}
-	if err := wire.ValidateInputOrigin(cfg.origin); err != nil {
+	if err := wire.ValidateOutputOrigin(cfg.origin); err != nil {
 		return nil, fmt.Errorf("invalid output log origin %q: %w", cfg.origin, err)
 	}
 

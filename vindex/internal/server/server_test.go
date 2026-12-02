@@ -714,9 +714,7 @@ func TestReadServer_RFC3986QueryAndCanonicalBounds(t *testing.T) {
 	wantPlusRoot := base64.StdEncoding.EncodeToString(plusRoot[:])
 	for _, target := range []string{
 		"/keys?key=golang.org%2Fx%2Fmod%2Bv1",
-		"/keys?key=golang.org/x/mod+v1",
 		"/keys?prefix=golang.org%2Fx%2Fmod%2B",
-		"/keys?prefix=golang.org/x/mod+",
 	} {
 		w := doReq(t, h, http.MethodGet, target, http.StatusOK)
 		if !strings.Contains(w.Body.String(), "\n"+plusKey+" "+wantPlusRoot+"\n") {
@@ -728,7 +726,6 @@ func TestReadServer_RFC3986QueryAndCanonicalBounds(t *testing.T) {
 
 	for _, target := range []string{
 		"/values?key=golang.org%2Fx%2Fmod%2Bv1&before=100",
-		"/values?key=golang.org/x/mod+v1&before=100",
 	} {
 		w := doReq(t, h, http.MethodGet, target, http.StatusOK)
 		if !strings.Contains(w.Body.String(), "\n\n7\n42\n") {
@@ -742,6 +739,9 @@ func TestReadServer_RFC3986QueryAndCanonicalBounds(t *testing.T) {
 		"/keys?key",
 		"/keys?key=",
 		"/keys?prefix=",
+		"/keys?key=golang.org/x/mod+v1",
+		"/keys?prefix=golang.org/x/mod+",
+		"/values?key=golang.org/x/mod+v1&before=100",
 		"/keys?key=" + strings.Repeat("k", mpt.MaxKeyLen+1),
 		"/keys?key=bad%00key",
 		"/keys?key=bad%20key",

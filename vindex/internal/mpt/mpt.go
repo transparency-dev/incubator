@@ -880,7 +880,7 @@ func validateProofWireBounds(root [sha256.Size]byte, hasTerminalLeaf bool, proof
 		}
 	}
 
-	const maxSplitBit = uint64(8 * MaxKeyLen)
+	const maxSplitBit = uint64(8*MaxKeyLen - 1)
 	prevBit := maxSplitBit + 1
 	for len(steps) > 0 {
 		ub, rest, err := cutCanonicalUvarint(steps)
