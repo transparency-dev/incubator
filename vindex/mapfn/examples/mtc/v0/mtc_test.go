@@ -70,12 +70,12 @@ func loadGoldenLeaves(tb testing.TB) []goldenLeafCase {
 func newMTCWASMHost(tb testing.TB, workers int) *wasmhost.WASMHost {
 	tb.Helper()
 	ctx := context.Background()
-	wasmPath := filepath.Join(tb.TempDir(), "mtc.wasm")
+	wasmPath := filepath.Join(tb.TempDir(), "mtc-v0.wasm")
 
 	cmd := exec.Command("go", "build", "-trimpath", "-ldflags=-buildid=", "-buildmode=c-shared", "-o", wasmPath, ".")
 	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
-		tb.Fatalf("failed to build mtc.wasm: %v\n%s", err, string(out))
+		tb.Fatalf("failed to build mtc-v0.wasm: %v\n%s", err, string(out))
 	}
 
 	wasmBytes, err := os.ReadFile(wasmPath)

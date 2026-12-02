@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:generate sh -c "GOOS=wasip1 GOARCH=wasm CGO_ENABLED=0 go build -trimpath -ldflags=\"-buildid=\" -buildmode=c-shared -o mtc.wasm ."
+//go:generate sh -c "GOOS=wasip1 GOARCH=wasm CGO_ENABLED=0 go build -trimpath -ldflags=\"-buildid=\" -buildmode=c-shared -o mtc-v0.wasm ."
 
-// Package main implements the MTC (Merkle Tree Certificates) WASM MapFn plugin.
+// Package main implements the legacy MTC (Merkle Tree Certificates) WASM MapFn plugin
+// for the Cloudflare bootstrap prototype (pre-draft-davidben-10 leaf format).
 package main
 
 import (

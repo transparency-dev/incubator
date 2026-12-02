@@ -346,9 +346,9 @@ func TestE2E_TamperedRootDetection(t *testing.T) {
 }
 
 func TestE2E_MTCPersonality_GoldenLeavesAndAuditor(t *testing.T) {
-	mtcMapper := mustExampleWASMHost(t, "mtc")
+	mtcMapper := mustExampleWASMHost(t, "mtc/v0")
 
-	goldenJSON, err := os.ReadFile(filepath.Join("..", "..", "mapfn", "examples", "mtc", "testdata", "golden_leaves.json"))
+	goldenJSON, err := os.ReadFile(filepath.Join("..", "..", "mapfn", "examples", "mtc", "v0", "testdata", "golden_leaves.json"))
 	if err != nil {
 		t.Fatalf("failed to read mtc golden_leaves.json: %v", err)
 	}
