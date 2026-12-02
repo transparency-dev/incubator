@@ -1,11 +1,16 @@
-# Go binaries
-/tlog-verify
-/proxy
-/client
-/ct
-/logandmap
-/sumdbindex
+# Build output directory
+/bin/
+
+# Go binaries (when built into repo root without -o)
+/clonelog
+/hammer
+/keygen
+/mock_log
 /sumdbverify
+/tlog-verify
+/vindex-auditor
+/vindex-client
+/vindex-wasm
 /vindexd
 
 # Go test binaries and coverage/profile outputs
