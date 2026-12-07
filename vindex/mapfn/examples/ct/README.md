@@ -35,3 +35,28 @@ vindex-wasm inspect --wasm=ct.wasm
 # Test against a leaf payload
 vindex-wasm test --wasm=ct.wasm --input_file=leaf.bin
 ```
+
+## Running with `vindexd`
+
+Production CT logs can contain hundreds of millions to 1B+ entries with high unique-domain cardinality. Default `vindexd` settings target small (~8 GiB RAM) hosts; for large CT logs on high-memory machines, raise the backfill coalescing and Pebble cache/memtable flags (see [Quickstart](../../../QUICKSTART.md#sizing--tuning-for-large-logs)):
+
+```bash
+vindexd \
+  --input_log_url="https://your-ct-log.example/" \
+  --input_log_origin="your-ct-log.example" \
+  --input_log_pubkey="/path/to/ct_log.vkey" \
+  --input_log_type="static-ct" \
+  --wasm_path="vindex/mapfn/examples/ct/ct.wasm" \
+  --prefix_policy="reversed-dns" \
+  --output_log_dir="/data/vindex/outputlog" \
+  --output_log_signer_key="/path/to/output_log_signer.sec" \
+  --db_path="/data/vindex/pebble" \
+  --mpt_dir="/data/vindex/mpt" \
+  --tile_cache_dir="/data/vindex/tiles" \
+  --coarse_checkpoint_interval=50000000 \
+  --backfill_max_pending_keys=50000000 \
+  --db_cache_size_mb=2048 \
+  --db_memtable_size_mb=128 \
+  --db_max_concurrent_compactions=8 \
+  --kv_chunk_cache_size=262144
+```

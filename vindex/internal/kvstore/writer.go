@@ -41,9 +41,9 @@ type activeChunkEntry struct {
 }
 
 // defaultGenChunkCacheSize bounds each generation of the in-memory active chunk cache
-// (2 generations = up to 524,288 cached keys by default).
+// (2 generations = up to 131,072 cached keys by default, sized for modest ~8 GiB hosts).
 const (
-	defaultGenChunkCacheSize = 262144
+	defaultGenChunkCacheSize = 65536
 	// maxKVIndexerWorkers caps parallel KVIndexer workers to 256 so 1-byte radix
 	// partitioning on SHA-256 hash[0] maps densely into disjoint SSTable ranges
 	// without empty buckets or excessive per-worker metadata.

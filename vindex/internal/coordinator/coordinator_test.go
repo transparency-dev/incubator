@@ -450,3 +450,75 @@ func TestCoordinator_RunReadinessAndConcurrency(t *testing.T) {
 		t.Fatalf("ReadinessCheck after Run = %v, want nil", err)
 	}
 }
+
+func TestCoordinator_BackfillDefaultsAndTuningWarning(t *testing.T) {
+	cDefault := New(Config{})
+	if cDefault.coarseCheckpointInterval != defaultCoarseCheckpointInterval ||
+		cDefault.backfillMaxPendingKeys != defaultBackfillMaxPendingKeys {
+		t.Fatalf("unexpected defaults: coarse=%d pending=%d, want %d/%d",
+			cDefault.coarseCheckpointInterval, cDefault.backfillMaxPendingKeys,
+			defaultCoarseCheckpointInterval, defaultBackfillMaxPendingKeys)
+	}
+
+	cTuned := New(Config{
+		CoarseCheckpointInterval: defaultCoarseCheckpointInterval * 5,
+		BackfillMaxPendingKeys:   defaultBackfillMaxPendingKeys * 25,
+	})
+	cHalfTuned := New(Config{
+		CoarseCheckpointInterval: defaultCoarseCheckpointInterval * 5,
+	})
+
+	for _, tc := range []struct {
+		name            string
+		coord           *Coordinator
+		remainingLeaves uint64
+		coarseFlushes   uint64
+		wantWarn        bool
+	}{
+		{
+			name:            "small_log_defaults_silent",
+			coord:           cDefault,
+			remainingLeaves: 5_000_000,
+			coarseFlushes:   1,
+			wantWarn:        false,
+		},
+		{
+			name:            "large_log_defaults_warns_at_start",
+			coord:           cDefault,
+			remainingLeaves: largeBackfillWarningThreshold,
+			coarseFlushes:   0,
+			wantWarn:        true,
+		},
+		{
+			name:            "many_coarse_flushes_warns",
+			coord:           cDefault,
+			remainingLeaves: 0,
+			coarseFlushes:   coarseFlushWarningThreshold,
+			wantWarn:        true,
+		},
+		{
+			name:            "partially_tuned_still_warns",
+			coord:           cHalfTuned,
+			remainingLeaves: largeBackfillWarningThreshold,
+			coarseFlushes:   0,
+			wantWarn:        true,
+		},
+		{
+			name:            "fully_tuned_silent",
+			coord:           cTuned,
+			remainingLeaves: 1_000_000_000,
+			coarseFlushes:   20,
+			wantWarn:        false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.coord.backfillTuningWarning(tc.remainingLeaves, tc.coarseFlushes)
+			if tc.wantWarn && got == "" {
+				t.Errorf("backfillTuningWarning(%d, %d) = empty, want warning", tc.remainingLeaves, tc.coarseFlushes)
+			}
+			if !tc.wantWarn && got != "" {
+				t.Errorf("backfillTuningWarning(%d, %d) = %q, want empty", tc.remainingLeaves, tc.coarseFlushes, got)
+			}
+		})
+	}
+}

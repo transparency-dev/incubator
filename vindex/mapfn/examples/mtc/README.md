@@ -87,6 +87,8 @@ vindexd \
 ```
 
 > **Note on `--input_log_policy`:** C2SP `tlog-policy` (`formats/policy.TLogPolicy.Verify`) currently requires the signing log key's name to equal the checkpoint origin, so `--input_log_policy` cannot yet be used for `mtc-tlog@v0.1.0` logs where the CA cosigner name (`oid/1.3.6.1.4.1.<caID>`) differs from the log origin (`oid/1.3.6.1.4.1.<caID>.0.<logNumber>`). Use `--input_log_pubkey` + `--input_log_origin` (or `--insecure_skip_verify` for local test logs) instead.
+>
+> **Sizing tip:** Default `vindexd` tuning targets ~8 GiB hosts; when indexing large production MTC logs on high-memory machines, pass larger `--coarse_checkpoint_interval`, `--backfill_max_pending_keys`, `--db_cache_size_mb`, `--db_memtable_size_mb`, `--db_max_concurrent_compactions`, and `--kv_chunk_cache_size` values (see [Quickstart](../../../QUICKSTART.md#sizing--tuning-for-large-logs)).
 
 ### `v0` (Cloudflare Bootstrap Prototype — Legacy)
 

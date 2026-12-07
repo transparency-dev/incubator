@@ -152,11 +152,21 @@ var defaultIterOpts = &pebble.IterOptions{
 	UseL6Filters: true,
 }
 
+const (
+	// Defaults are sized for modest single-host deployments (~8 GiB RAM).
+	// Operators indexing large high-velocity logs on higher-memory hosts should
+	// raise these via Options / vindexd flags (see vindex/QUICKSTART.md).
+	defaultCacheSizeMB              = 256
+	defaultMemTableSizeMB           = 64
+	defaultL0CompactionThreshold    = 8
+	defaultMaxConcurrentCompactions = 4
+)
+
 func buildPebbleOptions(dir string, opts *Options) (*pebble.Options, *pebble.Cache, string) {
-	cacheBytes := int64(512 << 20)
-	memTableBytes := uint64(128 << 20)
-	l0Compaction := 8
-	maxCompactions := 8
+	cacheBytes := int64(defaultCacheSizeMB << 20)
+	memTableBytes := uint64(defaultMemTableSizeMB << 20)
+	l0Compaction := defaultL0CompactionThreshold
+	maxCompactions := defaultMaxConcurrentCompactions
 	var maxOpenFiles int
 	inMem := dir == "" || dir == ":memory:"
 	if opts != nil {

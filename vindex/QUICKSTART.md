@@ -156,6 +156,31 @@ go run ./vindex/cmd/vindexd \
 
 For initial historical catch-ups without serving HTTP traffic, pass `--oneshot` to index up to the log tip and exit cleanly.
 
+#### Sizing & Tuning for Large Logs
+
+Default `vindexd` memory and backfill parameters (`--backfill_max_pending_keys=2000000`, `--coarse_checkpoint_interval=10000000`, `--db_cache_size_mb=256`, `--db_memtable_size_mb=64`, `--db_max_concurrent_compactions=4`, `--kv_chunk_cache_size=65536`) are sized for small deployments (~8 GiB RAM, moderate logs). Steady-state RAM scales primarily with the number of distinct canonical keys held in the in-memory MPT (~100–150 bytes per distinct key).
+
+When indexing very large or high-cardinality logs (e.g., 100M–1B+ Certificate Transparency or MTC logs on 64–256 GiB hosts), raise the backfill coalescing and Pebble flags to reduce MPT checkpoint churn and disk compaction overhead (`vindexd` also logs a warning during large Genesis Backfills if small-machine defaults remain active):
+
+```bash
+GOMEMLIMIT=128GiB vindexd \
+  --input_log_url="https://your-large-log.org" \
+  --input_log_origin="your-large-log.org" \
+  --input_log_pubkey="your-large-log.org+a1b2c3d4+..." \
+  --output_log_dir="/data/vindex/outlog" \
+  --output_log_signer_key="/path/to/output_log_signer.sec" \
+  --wasm_path="/path/to/compiled_plugin.wasm" \
+  --db_path="/data/vindex/pebble" \
+  --mpt_dir="/data/vindex/mpt" \
+  --tile_cache_dir="/data/vindex/tiles" \
+  --coarse_checkpoint_interval=50000000 \
+  --backfill_max_pending_keys=50000000 \
+  --db_cache_size_mb=2048 \
+  --db_memtable_size_mb=128 \
+  --db_max_concurrent_compactions=8 \
+  --kv_chunk_cache_size=262144
+```
+
 #### Log Verification Flags Across CLIs
 - **Input Log verification** (`vindexd`, `vindex-auditor`, `clonelog`, `vindex-client`, `sumdbverify`): supply either a [C2SP `tlog-policy` file](https://c2sp.org/tlog-policy) via `--input_log_policy` or a single-key verifier string/file via `--input_log_pubkey` (`<name>+<hash>+<base64Key>` or `mtc+<name>+<cosignerID>+<logID>+<ed25519_base64_pubkey>`).
 - **Output Log signing & witness quorum** (`vindexd`): sign checkpoints with `--output_log_signer_key`, and optionally require witness cosignatures via `--output_log_policy`.

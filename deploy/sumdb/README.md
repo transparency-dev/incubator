@@ -37,7 +37,7 @@ docker compose -f deploy/sumdb/docker-compose.yml up -d --build
 ```
 
 > [!NOTE]
-> **Initial Backfill Duration**: By default (`--from=0`), `vindexd` performs a full Genesis Backfill across all ~45M entries of `sum.golang.org`, during which `/readyz` returns `503` and queries wait until the initial Output Log commitment is published. To start serving immediately from a recent suffix horizon during local testing, override `command:` on `vindexd` with `--from=<recent-leaf-index>` (and pass `--max_from=<recent-leaf-index>` to `vindex-client` / `sumdbverify`).
+> **Initial Backfill Duration**: By default (`--from=0`), `vindexd` performs a full Genesis Backfill across all ~45M entries of `sum.golang.org`, during which `/readyz` returns `503` and queries wait until the initial Output Log commitment is published. Default memory settings fit ~8 GiB hosts; on larger hosts you can speed up backfill by passing higher tuning flags (see [Quickstart](../../vindex/QUICKSTART.md#sizing--tuning-for-large-logs)). To start serving immediately from a recent suffix horizon during local testing, override `command:` on `vindexd` with `--from=<recent-leaf-index>` (and pass `--max_from=<recent-leaf-index>` to `vindex-client` / `sumdbverify`).
 
 ### 2. Service Endpoints (via Loopback Gateway `127.0.0.1:8080`)
 

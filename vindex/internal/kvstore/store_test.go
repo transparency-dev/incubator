@@ -181,9 +181,10 @@ func TestBuildPebbleOptions(t *testing.T) {
 	if pOpts.MaxOpenFiles < 500 {
 		t.Errorf("expected auto-tuned MaxOpenFiles >= 500, got %d", pOpts.MaxOpenFiles)
 	}
-	if pOpts.MemTableSize != 128<<20 || pOpts.L0CompactionThreshold != 8 || pOpts.MaxConcurrentCompactions() != 8 {
-		t.Errorf("unexpected default Pebble options: mem=%d l0=%d comp=%d",
-			pOpts.MemTableSize, pOpts.L0CompactionThreshold, pOpts.MaxConcurrentCompactions())
+	if cache.MaxSize() != defaultCacheSizeMB<<20 || pOpts.MemTableSize != defaultMemTableSizeMB<<20 ||
+		pOpts.L0CompactionThreshold != defaultL0CompactionThreshold || pOpts.MaxConcurrentCompactions() != defaultMaxConcurrentCompactions {
+		t.Errorf("unexpected default Pebble options: cache=%d mem=%d l0=%d comp=%d",
+			cache.MaxSize(), pOpts.MemTableSize, pOpts.L0CompactionThreshold, pOpts.MaxConcurrentCompactions())
 	}
 	if len(pOpts.Levels) != 7 {
 		t.Fatalf("expected 7 levels, got %d", len(pOpts.Levels))
