@@ -243,6 +243,12 @@ func (f *TiledFetcher) SetStaticCT(isStatic bool) {
 	f.isStaticCT = isStatic
 }
 
+func (f *TiledFetcher) isStaticCTMode() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.isStaticCT
+}
+
 // SetSkipTileAuth configures FetchTiles to fetch entry bundles without fetching per-bundle
 // hash tiles (tile/0/*..tile/7/*), returning per-leaf RFC 6962 hashes in LeafBundle.LeafHashes
 // so callers maintaining a running compact range can authenticate entries against signed checkpoints.
@@ -480,16 +486,29 @@ func (f *TiledFetcher) FetchTiles(ctx context.Context, startLeafIdx, count uint6
 					return fmt.Errorf("entry bundle %d has %d entries, want at least %d", bIdx, len(bundle.Entries), p)
 				}
 				bundle.Entries = bundle.Entries[:p]
+			} else if (skipTileAuth || treeHash != ([32]byte{})) && treeSize > 0 && len(bundle.Entries) != int(bundleSz) {
+				if bundlePBuf != nil {
+					bundlePBuf.Release()
+				}
+				metrics.InputFetchErrorsTotal.Inc()
+				return fmt.Errorf("entry bundle %d has %d entries, want %d", bIdx, len(bundle.Entries), bundleSz)
+			} else if len(bundle.Entries) > int(bundleSz) {
+				if bundlePBuf != nil {
+					bundlePBuf.Release()
+				}
+				metrics.InputFetchErrorsTotal.Inc()
+				return fmt.Errorf("entry bundle %d has %d entries, exceeds max width %d", bIdx, len(bundle.Entries), bundleSz)
 			}
 
 			bundleStartIdx := bIdx * bundleSz
 			if skipTileAuth {
 				bundles[bIdx-startBundle] = &LeafBundle{
-					BundleIdx:    bIdx,
-					StartLeafIdx: bundleStartIdx,
-					Leaves:       bundle.Entries,
-					LeafHashes:   hashStandardLeaves(bundle.Entries),
-					pooledBuf:    bundlePBuf,
+					BundleIdx:       bIdx,
+					StartLeafIdx:    bundleStartIdx,
+					Leaves:          bundle.Entries,
+					LeafHashes:      hashStandardLeaves(bundle.Entries),
+					pooledBuf:       bundlePBuf,
+					unauthenticated: true,
 				}
 				return nil
 			}
@@ -594,7 +613,15 @@ func (f *TiledFetcher) readCachedTile(ctx context.Context, treeSize uint64, tree
 	delete(f.upperInFlight, key)
 	if err == nil && (p == 0 || (f.upperTileSize == treeSize && f.upperTileHash == treeHash)) && f.upperTiles != nil {
 		if len(f.upperTiles) >= 4096 {
-			clear(f.upperTiles)
+			// Evict level-0 tiles first so sequential consistency proofs do not flush hot upper tiles.
+			for k := range f.upperTiles {
+				if k.level == 0 {
+					delete(f.upperTiles, k)
+				}
+			}
+			if len(f.upperTiles) >= 4096 {
+				clear(f.upperTiles)
+			}
 		}
 		f.upperTiles[key] = data
 	}
@@ -603,6 +630,17 @@ func (f *TiledFetcher) readCachedTile(ctx context.Context, treeSize uint64, tree
 	close(call.done)
 	f.upperTileMu.Unlock()
 	return data, err
+}
+
+func (f *TiledFetcher) evictCachedTiles(keys []upperTileKey) {
+	if len(keys) == 0 {
+		return
+	}
+	f.upperTileMu.Lock()
+	for _, k := range keys {
+		delete(f.upperTiles, k)
+	}
+	f.upperTileMu.Unlock()
 }
 
 func (f *TiledFetcher) verifyTileAgainstTreeRoot(ctx context.Context, bIdx, bundleStartIdx uint64, numLeaves int, tileData []byte, treeSize uint64, treeHash [32]byte) error {
@@ -620,6 +658,8 @@ func (f *TiledFetcher) verifyTileAgainstTreeRoot(ctx context.Context, bIdx, bund
 	}
 	leafHash := tileData[lastOffset*32 : (lastOffset+1)*32]
 
+	var touchedMu sync.Mutex
+	var touched []upperTileKey
 	pb, err := tclient.NewProofBuilder(ctx, treeSize, func(ctx context.Context, level, index uint64, p uint8) ([]byte, error) {
 		if level == 0 && index == bIdx {
 			wantLen := (lastOffset + 1) * 32
@@ -628,6 +668,9 @@ func (f *TiledFetcher) verifyTileAgainstTreeRoot(ctx context.Context, bIdx, bund
 			}
 			return tileData, nil
 		}
+		touchedMu.Lock()
+		touched = append(touched, upperTileKey{level: level, index: index, p: p})
+		touchedMu.Unlock()
 		return f.readCachedTile(ctx, treeSize, treeHash, level, index, p)
 	})
 	if err != nil {
@@ -639,6 +682,7 @@ func (f *TiledFetcher) verifyTileAgainstTreeRoot(ctx context.Context, bIdx, bund
 		return fmt.Errorf("failed to build inclusion proof for leaf %d (bundle %d): %w", lastLeafIdx, bIdx, err)
 	}
 	if err := proof.VerifyInclusion(rfc6962.DefaultHasher, lastLeafIdx, treeSize, leafHash, incProof, treeHash[:]); err != nil {
+		f.evictCachedTiles(touched)
 		return fmt.Errorf("level-0 tile %d failed inclusion verification against checkpoint root %x: %w", bIdx, treeHash, err)
 	}
 	return nil
@@ -646,20 +690,34 @@ func (f *TiledFetcher) verifyTileAgainstTreeRoot(ctx context.Context, bIdx, bund
 
 // ConsistencyProof builds a Merkle consistency proof between smaller and larger tree sizes.
 func (f *TiledFetcher) ConsistencyProof(ctx context.Context, smaller, larger uint64) ([][]byte, error) {
+	f.mu.Lock()
+	treeSize := f.treeSize
+	treeHash := f.treeHash
+	f.mu.Unlock()
+	var cacheHash [sha256.Size]byte
+	if treeSize == larger {
+		cacheHash = treeHash
+	}
+	return f.consistencyProof(ctx, smaller, larger, cacheHash, nil)
+}
+
+func (f *TiledFetcher) consistencyProof(ctx context.Context, smaller, larger uint64, treeHash [sha256.Size]byte, touched *[]upperTileKey) ([][]byte, error) {
 	if smaller > larger {
 		return nil, fmt.Errorf("smaller tree size (%d) exceeds larger tree size (%d)", smaller, larger)
 	}
 	if smaller == 0 || smaller == larger {
 		return nil, nil
 	}
-	f.mu.Lock()
-	treeSize := f.treeSize
-	treeHash := f.treeHash
-	f.mu.Unlock()
 	readTile := f.fetcher.ReadTile
-	if treeSize == larger && treeHash != ([32]byte{}) {
+	var touchedMu sync.Mutex
+	if treeHash != ([sha256.Size]byte{}) {
 		readTile = func(ctx context.Context, level, index uint64, p uint8) ([]byte, error) {
-			return f.readCachedTile(ctx, treeSize, treeHash, level, index, p)
+			if touched != nil {
+				touchedMu.Lock()
+				*touched = append(*touched, upperTileKey{level: level, index: index, p: p})
+				touchedMu.Unlock()
+			}
+			return f.readCachedTile(ctx, larger, treeHash, level, index, p)
 		}
 	}
 	pb, err := tclient.NewProofBuilder(ctx, larger, readTile)
@@ -679,25 +737,28 @@ func (f *TiledFetcher) CompactRangeAt(ctx context.Context, size, treeSize uint64
 	if size == 0 {
 		return nil, nil
 	}
+	if treeHash == ([sha256.Size]byte{}) {
+		return nil, errors.New("cannot verify compact range against zero treeHash")
+	}
 
 	nodes := compact.RangeNodes(0, size, nil)
 
 	hashes := make([][sha256.Size]byte, len(nodes))
+	touched := make([]upperTileKey, 0, len(nodes))
 	for i, id := range nodes {
-		tileLevel := uint64(id.Level / 8)
-		withinHeight := uint(id.Level % 8)
-		span := uint64(1) << withinHeight
-		globalHashIdx := id.Index << withinHeight
-		tileIdx := globalHashIdx >> 8
-		startOff := globalHashIdx & 0xFF
+		tileLevel, tileIdx, nodeLevel, nodeIdx := layout.NodeCoordsToTileAddress(uint64(id.Level), id.Index)
+		span := uint64(1) << nodeLevel
+		startOff := nodeIdx * span
 		p := layout.PartialTileSize(tileLevel, tileIdx, treeSize)
 
+		touched = append(touched, upperTileKey{level: tileLevel, index: tileIdx, p: p})
 		tileData, err := f.readCachedTile(ctx, treeSize, treeHash, tileLevel, tileIdx, p)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read tile (%d, %d, p=%d) for compact range node (%d, %d): %w", tileLevel, tileIdx, p, id.Level, id.Index, err)
 		}
 		needBytes := int(startOff+span) * sha256.Size
 		if len(tileData) < needBytes {
+			f.evictCachedTiles(touched)
 			return nil, fmt.Errorf("tile (%d, %d, p=%d) too short: got %d bytes, need %d", tileLevel, tileIdx, p, len(tileData), needBytes)
 		}
 
@@ -724,16 +785,17 @@ func (f *TiledFetcher) CompactRangeAt(ctx context.Context, size, treeSize uint64
 	}
 	if size == treeSize {
 		if !bytes.Equal(crRoot, treeHash[:]) {
+			f.evictCachedTiles(touched)
 			return nil, fmt.Errorf("compact range root %x != checkpoint root %x at size %d", crRoot, treeHash, size)
 		}
 		return hashes, nil
 	}
-	f.SetTreeState(treeSize, treeHash)
-	consProof, err := f.ConsistencyProof(ctx, size, treeSize)
+	consProof, err := f.consistencyProof(ctx, size, treeSize, treeHash, &touched)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch consistency proof (%d -> %d) for compact range seed: %w", size, treeSize, err)
 	}
 	if err := proof.VerifyConsistency(rfc6962.DefaultHasher, size, treeSize, consProof, crRoot, treeHash[:]); err != nil {
+		f.evictCachedTiles(touched)
 		return nil, fmt.Errorf("compact range seed (%d -> %d) failed consistency verification: %w", size, treeSize, err)
 	}
 	return hashes, nil
@@ -777,6 +839,25 @@ func hashStandardLeaves(entries [][]byte) [][sha256.Size]byte {
 	return hashes
 }
 
+func hashStaticCTLeaves(entries [][]byte) ([][sha256.Size]byte, error) {
+	hashes := make([][sha256.Size]byte, len(entries))
+	h := sha256.New()
+	for i, raw := range entries {
+		leaf, rem, err := sunlight.ReadTileLeaf(raw)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse cached static-ct leaf %d: %w", i, err)
+		}
+		if len(rem) != 0 {
+			return nil, fmt.Errorf("cached static-ct leaf %d has %d trailing bytes", i, len(rem))
+		}
+		h.Reset()
+		h.Write(rfc6962LeafPrefix[:])
+		h.Write(leaf.MerkleTreeLeaf())
+		h.Sum(hashes[i][:0])
+	}
+	return hashes, nil
+}
+
 func (f *TiledFetcher) readLevel0Tile(ctx context.Context, bIdx uint64, p uint8) ([]byte, func(), error) {
 	var tileData []byte
 	var tileRelease func()
@@ -808,7 +889,7 @@ func (f *TiledFetcher) fetchStaticCTBundle(ctx context.Context, bIdx, treeSize u
 	}
 
 	if skipTileAuth {
-		lb, err := parseStaticCTBundleUnverified(dataTile, bIdx, p)
+		lb, err := parseStaticCTBundleUnverified(dataTile, bIdx, p, treeSize)
 		if err != nil {
 			if dataPBuf != nil {
 				dataPBuf.Release()
@@ -816,6 +897,7 @@ func (f *TiledFetcher) fetchStaticCTBundle(ctx context.Context, bIdx, treeSize u
 			return nil, err
 		}
 		lb.pooledBuf = dataPBuf
+		lb.unauthenticated = true
 		return lb, nil
 	}
 
@@ -847,27 +929,49 @@ func (f *TiledFetcher) fetchStaticCTBundle(ctx context.Context, bIdx, treeSize u
 	return lb, nil
 }
 
-func parseStaticCTBundleUnverified(dataTile []byte, bIdx uint64, p uint8) (*LeafBundle, error) {
+func parseStaticCTBundleUnverified(dataTile []byte, bIdx uint64, p uint8, treeSize uint64) (*LeafBundle, error) {
+	const maxWidth = int(layout.EntryBundleWidth)
+	wantEntries := int(p)
+	if wantEntries == 0 && treeSize > 0 {
+		wantEntries = maxWidth
+	}
+	capHint := wantEntries
+	if capHint == 0 {
+		capHint = maxWidth
+	}
+
 	rest := dataTile
-	var leaves [][]byte
-	var leafHashes [][sha256.Size]byte
+	leaves := make([][]byte, 0, capHint)
+	leafHashes := make([][sha256.Size]byte, 0, capHint)
+	h := sha256.New()
 	idx := 0
 	for len(rest) > 0 {
 		if p != 0 && idx == int(p) {
 			break
+		}
+		if idx == maxWidth {
+			return nil, fmt.Errorf("static-ct bundle %d has trailing data beyond %d entries", bIdx, maxWidth)
 		}
 		leaf, remaining, err := sunlight.ReadTileLeaf(rest)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse static-ct leaf %d in bundle %d: %w", idx, bIdx, err)
 		}
 		rawLeaf := rest[:len(rest)-len(remaining)]
-		h := rfc6962.DefaultHasher.HashLeaf(leaf.MerkleTreeLeaf())
 		var hh [sha256.Size]byte
-		copy(hh[:], h)
+		h.Reset()
+		h.Write(rfc6962LeafPrefix[:])
+		h.Write(leaf.MerkleTreeLeaf())
+		h.Sum(hh[:0])
 		leaves = append(leaves, rawLeaf)
 		leafHashes = append(leafHashes, hh)
 		rest = remaining
 		idx++
+	}
+	if wantEntries > 0 && len(leaves) != wantEntries {
+		return nil, fmt.Errorf("static-ct bundle %d has %d entries, want %d", bIdx, len(leaves), wantEntries)
+	}
+	if len(leaves) == 0 {
+		return nil, fmt.Errorf("static-ct bundle %d is empty", bIdx)
 	}
 	return &LeafBundle{
 		BundleIdx:    bIdx,
@@ -919,7 +1023,10 @@ func (f *TiledFetcher) readStaticCTDataTilePooled(ctx context.Context, bIdx uint
 
 func parseAndVerifyStaticCTBundle(dataTile, treeTile []byte, bIdx uint64, p uint8) (*LeafBundle, error) {
 	rest := dataTile
-	var leaves [][]byte
+	capHint := len(treeTile) / sha256.Size
+	leaves := make([][]byte, 0, capHint)
+	leafHashes := make([][sha256.Size]byte, 0, capHint)
+	h := sha256.New()
 	idx := 0
 	for len(rest) > 0 {
 		if p != 0 && idx == int(p) {
@@ -933,12 +1040,17 @@ func parseAndVerifyStaticCTBundle(dataTile, treeTile []byte, bIdx uint64, p uint
 			return nil, fmt.Errorf("static-ct tree tile length %d mismatch: too short for leaf %d in bundle %d", len(treeTile), idx, bIdx)
 		}
 		rawLeaf := rest[:len(rest)-len(remaining)]
-		h := rfc6962.DefaultHasher.HashLeaf(leaf.MerkleTreeLeaf())
+		var hh [sha256.Size]byte
+		h.Reset()
+		h.Write(rfc6962LeafPrefix[:])
+		h.Write(leaf.MerkleTreeLeaf())
+		h.Sum(hh[:0])
 		expected := treeTile[idx*32 : (idx+1)*32]
-		if !bytes.Equal(h, expected) {
+		if !bytes.Equal(hh[:], expected) {
 			return nil, fmt.Errorf("leaf %d in bundle %d hash mismatch against tree tile", idx, bIdx)
 		}
 		leaves = append(leaves, rawLeaf)
+		leafHashes = append(leafHashes, hh)
 		rest = remaining
 		idx++
 	}
@@ -950,6 +1062,7 @@ func parseAndVerifyStaticCTBundle(dataTile, treeTile []byte, bIdx uint64, p uint
 		BundleIdx:    bIdx,
 		StartLeafIdx: bIdx * uint64(layout.EntryBundleWidth),
 		Leaves:       leaves,
+		LeafHashes:   leafHashes,
 	}, nil
 }
 

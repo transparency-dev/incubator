@@ -43,11 +43,12 @@ type Checkpoint struct {
 
 // LeafBundle contains a chunk of contiguous raw leaves from the Input Log.
 type LeafBundle struct {
-	BundleIdx    uint64
-	StartLeafIdx uint64
-	Leaves       [][]byte
-	LeafHashes   [][sha256.Size]byte
-	pooledBuf    *pooledBuffer
+	BundleIdx       uint64
+	StartLeafIdx    uint64
+	Leaves          [][]byte
+	LeafHashes      [][sha256.Size]byte
+	pooledBuf       *pooledBuffer
+	unauthenticated bool
 }
 
 // Release decrements the reference count of the underlying pooled buffer, returning it to pool on zero.

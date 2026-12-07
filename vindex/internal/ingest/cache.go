@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -110,8 +111,9 @@ var bundleMarshalPool = sync.Pool{
 }
 
 // PutBundle stores a LeafBundle on disk (or in memory if cacheDir is not configured).
+// Unauthenticated bundles (e.g. fetched with SetSkipTileAuth(true)) are never cached.
 func (c *ManagedTileCache) PutBundle(bundle *LeafBundle) error {
-	if c == nil || bundle == nil {
+	if c == nil || bundle == nil || bundle.unauthenticated {
 		return nil
 	}
 
@@ -344,5 +346,6 @@ func cloneLeafBundle(b *LeafBundle) *LeafBundle {
 		BundleIdx:    b.BundleIdx,
 		StartLeafIdx: b.StartLeafIdx,
 		Leaves:       leaves,
+		LeafHashes:   slices.Clone(b.LeafHashes),
 	}
 }
