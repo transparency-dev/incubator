@@ -46,6 +46,7 @@ type LeafBundle struct {
 	BundleIdx    uint64
 	StartLeafIdx uint64
 	Leaves       [][]byte
+	LeafHashes   [][sha256.Size]byte
 	pooledBuf    *pooledBuffer
 }
 
@@ -63,6 +64,7 @@ type MappedBatch struct {
 	EndLeafIdx   uint64
 	Count        uint32
 	KeyIndices   map[string][]uint64
+	LeafHashes   [][sha256.Size]byte
 }
 
 // Merge combines another MappedBatch into this one.
@@ -84,6 +86,9 @@ func (b *MappedBatch) Merge(other *MappedBatch) {
 		for k, indices := range other.KeyIndices {
 			b.KeyIndices[k] = append(b.KeyIndices[k], indices...)
 		}
+	}
+	if len(other.LeafHashes) > 0 {
+		b.LeafHashes = append(b.LeafHashes, other.LeafHashes...)
 	}
 	if otherEnd > b.EndLeafIdx {
 		b.EndLeafIdx = otherEnd

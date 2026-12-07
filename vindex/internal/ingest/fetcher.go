@@ -32,6 +32,7 @@ import (
 	"filippo.io/sunlight"
 	"github.com/transparency-dev/incubator/vindex/internal/metrics"
 	"github.com/transparency-dev/incubator/vindex/internal/wire"
+	"github.com/transparency-dev/merkle/compact"
 	"github.com/transparency-dev/merkle/proof"
 	"github.com/transparency-dev/merkle/rfc6962"
 	"github.com/transparency-dev/tessera/api"
@@ -203,6 +204,7 @@ type TiledFetcher struct {
 	baseURL         *url.URL
 	httpClient      *http.Client
 	isStaticCT      bool
+	skipTileAuth    bool
 
 	upperTileMu   sync.Mutex
 	upperTileSize uint64
@@ -239,6 +241,15 @@ func (f *TiledFetcher) SetStaticCT(isStatic bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.isStaticCT = isStatic
+}
+
+// SetSkipTileAuth configures FetchTiles to fetch entry bundles without fetching per-bundle
+// hash tiles (tile/0/*..tile/7/*), returning per-leaf RFC 6962 hashes in LeafBundle.LeafHashes
+// so callers maintaining a running compact range can authenticate entries against signed checkpoints.
+func (f *TiledFetcher) SetSkipTileAuth(skip bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.skipTileAuth = skip
 }
 
 // NewTiledFetcherWithReader creates a new TiledFetcher using a custom TiledReader.
@@ -403,6 +414,7 @@ func (f *TiledFetcher) FetchTiles(ctx context.Context, startLeafIdx, count uint6
 	treeSize := f.treeSize
 	treeHash := f.treeHash
 	isStaticCT := f.isStaticCT
+	skipTileAuth := f.skipTileAuth
 	f.mu.Unlock()
 
 	if treeSize > 0 {
@@ -427,7 +439,7 @@ func (f *TiledFetcher) FetchTiles(ctx context.Context, startLeafIdx, count uint6
 		bIdx := bIdx
 		g.Go(func() error {
 			if isStaticCT {
-				bundle, err := f.fetchStaticCTBundle(gCtx, bIdx, treeSize, treeHash)
+				bundle, err := f.fetchStaticCTBundle(gCtx, bIdx, treeSize, treeHash, skipTileAuth)
 				if err != nil {
 					metrics.InputFetchErrorsTotal.Inc()
 					return fmt.Errorf("failed to fetch static-ct bundle %d: %w", bIdx, err)
@@ -470,6 +482,18 @@ func (f *TiledFetcher) FetchTiles(ctx context.Context, startLeafIdx, count uint6
 				bundle.Entries = bundle.Entries[:p]
 			}
 
+			bundleStartIdx := bIdx * bundleSz
+			if skipTileAuth {
+				bundles[bIdx-startBundle] = &LeafBundle{
+					BundleIdx:    bIdx,
+					StartLeafIdx: bundleStartIdx,
+					Leaves:       bundle.Entries,
+					LeafHashes:   hashStandardLeaves(bundle.Entries),
+					pooledBuf:    bundlePBuf,
+				}
+				return nil
+			}
+
 			tileData, tileRelease, err := f.readLevel0Tile(gCtx, bIdx, p)
 			if err != nil {
 				if bundlePBuf != nil {
@@ -482,7 +506,6 @@ func (f *TiledFetcher) FetchTiles(ctx context.Context, startLeafIdx, count uint6
 				defer tileRelease()
 			}
 
-			bundleStartIdx := bIdx * bundleSz
 			if err := verifyBundleWithTile(&bundle, tileData, bundleStartIdx); err != nil {
 				if bundlePBuf != nil {
 					bundlePBuf.Release()
@@ -570,7 +593,7 @@ func (f *TiledFetcher) readCachedTile(ctx context.Context, treeSize uint64, tree
 	f.upperTileMu.Lock()
 	delete(f.upperInFlight, key)
 	if err == nil && (p == 0 || (f.upperTileSize == treeSize && f.upperTileHash == treeHash)) && f.upperTiles != nil {
-		if len(f.upperTiles) >= 1024 {
+		if len(f.upperTiles) >= 4096 {
 			clear(f.upperTiles)
 		}
 		f.upperTiles[key] = data
@@ -629,11 +652,129 @@ func (f *TiledFetcher) ConsistencyProof(ctx context.Context, smaller, larger uin
 	if smaller == 0 || smaller == larger {
 		return nil, nil
 	}
-	pb, err := tclient.NewProofBuilder(ctx, larger, f.fetcher.ReadTile)
+	f.mu.Lock()
+	treeSize := f.treeSize
+	treeHash := f.treeHash
+	f.mu.Unlock()
+	readTile := f.fetcher.ReadTile
+	if treeSize == larger && treeHash != ([32]byte{}) {
+		readTile = func(ctx context.Context, level, index uint64, p uint8) ([]byte, error) {
+			return f.readCachedTile(ctx, treeSize, treeHash, level, index, p)
+		}
+	}
+	pb, err := tclient.NewProofBuilder(ctx, larger, readTile)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create proof builder for consistency proof (%d -> %d): %w", smaller, larger, err)
 	}
 	return pb.ConsistencyProof(ctx, smaller, larger)
+}
+
+// CompactRangeAt constructs and verifies the RFC 6962 compact range hashes for [0, size)
+// using only unpruned upper hash tiles (per c2sp.org/tlog-tiles pruning rules, every required
+// tile has end_index > size). The resulting compact range root is verified against (treeSize, treeHash).
+func (f *TiledFetcher) CompactRangeAt(ctx context.Context, size, treeSize uint64, treeHash [sha256.Size]byte) ([][sha256.Size]byte, error) {
+	if size > treeSize {
+		return nil, fmt.Errorf("compact range size (%d) exceeds tree size (%d)", size, treeSize)
+	}
+	if size == 0 {
+		return nil, nil
+	}
+
+	nodes := compact.RangeNodes(0, size, nil)
+
+	hashes := make([][sha256.Size]byte, len(nodes))
+	for i, id := range nodes {
+		tileLevel := uint64(id.Level / 8)
+		withinHeight := uint(id.Level % 8)
+		span := uint64(1) << withinHeight
+		globalHashIdx := id.Index << withinHeight
+		tileIdx := globalHashIdx >> 8
+		startOff := globalHashIdx & 0xFF
+		p := layout.PartialTileSize(tileLevel, tileIdx, treeSize)
+
+		tileData, err := f.readCachedTile(ctx, treeSize, treeHash, tileLevel, tileIdx, p)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read tile (%d, %d, p=%d) for compact range node (%d, %d): %w", tileLevel, tileIdx, p, id.Level, id.Index, err)
+		}
+		needBytes := int(startOff+span) * sha256.Size
+		if len(tileData) < needBytes {
+			return nil, fmt.Errorf("tile (%d, %d, p=%d) too short: got %d bytes, need %d", tileLevel, tileIdx, p, len(tileData), needBytes)
+		}
+
+		subHash, err := foldTileSubtree(tileData[int(startOff)*sha256.Size : needBytes])
+		if err != nil {
+			return nil, err
+		}
+		hashes[i] = subHash
+	}
+
+	// Verify the reconstructed compact range root against the signed checkpoint (treeSize, treeHash).
+	rf := compact.RangeFactory{Hash: rfc6962.DefaultHasher.HashChildren}
+	rawHashes := make([][]byte, len(hashes))
+	for i := range hashes {
+		rawHashes[i] = hashes[i][:]
+	}
+	cr, err := rf.NewRange(0, size, rawHashes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to construct compact range at size %d: %w", size, err)
+	}
+	crRoot, err := cr.GetRootHash(nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to compute compact range root at size %d: %w", size, err)
+	}
+	if size == treeSize {
+		if !bytes.Equal(crRoot, treeHash[:]) {
+			return nil, fmt.Errorf("compact range root %x != checkpoint root %x at size %d", crRoot, treeHash, size)
+		}
+		return hashes, nil
+	}
+	f.SetTreeState(treeSize, treeHash)
+	consProof, err := f.ConsistencyProof(ctx, size, treeSize)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch consistency proof (%d -> %d) for compact range seed: %w", size, treeSize, err)
+	}
+	if err := proof.VerifyConsistency(rfc6962.DefaultHasher, size, treeSize, consProof, crRoot, treeHash[:]); err != nil {
+		return nil, fmt.Errorf("compact range seed (%d -> %d) failed consistency verification: %w", size, treeSize, err)
+	}
+	return hashes, nil
+}
+
+// foldTileSubtree folds a power-of-two slice of 32-byte RFC 6962 hashes into a single subtree root.
+func foldTileSubtree(tileSlice []byte) ([sha256.Size]byte, error) {
+	n := len(tileSlice) / sha256.Size
+	if n == 0 || (n&(n-1)) != 0 {
+		return [sha256.Size]byte{}, fmt.Errorf("invalid subtree hash count %d", n)
+	}
+	if n == 1 {
+		var out [sha256.Size]byte
+		copy(out[:], tileSlice[:sha256.Size])
+		return out, nil
+	}
+	layer := make([][sha256.Size]byte, n)
+	for i := range n {
+		copy(layer[i][:], tileSlice[i*sha256.Size:(i+1)*sha256.Size])
+	}
+	for len(layer) > 1 {
+		next := make([][sha256.Size]byte, len(layer)/2)
+		for i := range next {
+			h := rfc6962.DefaultHasher.HashChildren(layer[2*i][:], layer[2*i+1][:])
+			copy(next[i][:], h)
+		}
+		layer = next
+	}
+	return layer[0], nil
+}
+
+func hashStandardLeaves(entries [][]byte) [][sha256.Size]byte {
+	hashes := make([][sha256.Size]byte, len(entries))
+	h := sha256.New()
+	for i, leaf := range entries {
+		h.Reset()
+		h.Write(rfc6962LeafPrefix[:])
+		h.Write(leaf)
+		h.Sum(hashes[i][:0])
+	}
+	return hashes
 }
 
 func (f *TiledFetcher) readLevel0Tile(ctx context.Context, bIdx uint64, p uint8) ([]byte, func(), error) {
@@ -659,19 +800,34 @@ func (f *TiledFetcher) readLevel0Tile(ctx context.Context, bIdx uint64, p uint8)
 	return tileData, tileRelease, nil
 }
 
-func (f *TiledFetcher) fetchStaticCTBundle(ctx context.Context, bIdx, treeSize uint64, treeHash [32]byte) (*LeafBundle, error) {
+func (f *TiledFetcher) fetchStaticCTBundle(ctx context.Context, bIdx, treeSize uint64, treeHash [32]byte, skipTileAuth bool) (*LeafBundle, error) {
 	p := layout.PartialTileSize(0, bIdx, treeSize)
+	dataTile, dataPBuf, err := f.readStaticCTDataTilePooled(ctx, bIdx, p)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch data tile %d: %w", bIdx, err)
+	}
+
+	if skipTileAuth {
+		lb, err := parseStaticCTBundleUnverified(dataTile, bIdx, p)
+		if err != nil {
+			if dataPBuf != nil {
+				dataPBuf.Release()
+			}
+			return nil, err
+		}
+		lb.pooledBuf = dataPBuf
+		return lb, nil
+	}
+
 	tileData, tileRelease, err := f.readLevel0Tile(ctx, bIdx, p)
 	if err != nil {
+		if dataPBuf != nil {
+			dataPBuf.Release()
+		}
 		return nil, fmt.Errorf("failed to fetch tree tile %d: %w", bIdx, err)
 	}
 	if tileRelease != nil {
 		defer tileRelease()
-	}
-
-	dataTile, dataPBuf, err := f.readStaticCTDataTilePooled(ctx, bIdx, p)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch data tile %d: %w", bIdx, err)
 	}
 
 	lb, err := parseAndVerifyStaticCTBundle(dataTile, tileData, bIdx, p)
@@ -689,6 +845,36 @@ func (f *TiledFetcher) fetchStaticCTBundle(ctx context.Context, bIdx, treeSize u
 	}
 	lb.pooledBuf = dataPBuf
 	return lb, nil
+}
+
+func parseStaticCTBundleUnverified(dataTile []byte, bIdx uint64, p uint8) (*LeafBundle, error) {
+	rest := dataTile
+	var leaves [][]byte
+	var leafHashes [][sha256.Size]byte
+	idx := 0
+	for len(rest) > 0 {
+		if p != 0 && idx == int(p) {
+			break
+		}
+		leaf, remaining, err := sunlight.ReadTileLeaf(rest)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse static-ct leaf %d in bundle %d: %w", idx, bIdx, err)
+		}
+		rawLeaf := rest[:len(rest)-len(remaining)]
+		h := rfc6962.DefaultHasher.HashLeaf(leaf.MerkleTreeLeaf())
+		var hh [sha256.Size]byte
+		copy(hh[:], h)
+		leaves = append(leaves, rawLeaf)
+		leafHashes = append(leafHashes, hh)
+		rest = remaining
+		idx++
+	}
+	return &LeafBundle{
+		BundleIdx:    bIdx,
+		StartLeafIdx: bIdx * uint64(layout.EntryBundleWidth),
+		Leaves:       leaves,
+		LeafHashes:   leafHashes,
+	}, nil
 }
 
 func staticCTDataPath(bIdx uint64, p uint8) string {

@@ -17,6 +17,7 @@ package ingest
 import (
 	"container/heap"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"runtime"
@@ -40,6 +41,7 @@ type IngestionPipeline struct {
 	bundleSize        uint64
 	bundleTimeout     time.Duration
 	chanCap           int
+	computeLeafHashes bool
 }
 
 // DefaultPipelineChannelCapacity calculates the recommended buffer capacity for ingestion channels.
@@ -91,6 +93,13 @@ func (p *IngestionPipeline) SetChannelCapacity(c int) {
 		c = 1
 	}
 	p.chanCap = c
+}
+
+// SetComputeLeafHashes configures the pipeline to populate MappedBatch.LeafHashes
+// for each emitted batch (using precomputed LeafBundle.LeafHashes when present, or
+// computing RFC 6962 standard leaf hashes SHA-256(0x00 || leaf) otherwise).
+func (p *IngestionPipeline) SetComputeLeafHashes(enable bool) {
+	p.computeLeafHashes = enable
 }
 
 // SetFetchWorkers sets the number of concurrent tile fetch worker goroutines.
@@ -342,7 +351,18 @@ func (p *IngestionPipeline) StreamBatches(ctx context.Context, fromLeafIdx, targ
 					bundleCtx, bundleCancel = context.WithTimeout(workerCtx, p.bundleTimeout)
 				}
 
-				subLeaves := bundle.Leaves[startIdx-bundle.StartLeafIdx : endIdx-bundle.StartLeafIdx]
+				subOff := startIdx - bundle.StartLeafIdx
+				subEnd := endIdx - bundle.StartLeafIdx
+				subLeaves := bundle.Leaves[subOff:subEnd]
+				var subLeafHashes [][sha256.Size]byte
+				if p.computeLeafHashes {
+					if uint64(len(bundle.LeafHashes)) == uint64(len(bundle.Leaves)) {
+						subLeafHashes = make([][sha256.Size]byte, subEnd-subOff)
+						copy(subLeafHashes, bundle.LeafHashes[subOff:subEnd])
+					} else {
+						subLeafHashes = hashStandardLeaves(subLeaves)
+					}
+				}
 				keyIndices := make(map[string][]uint64, len(subLeaves))
 				var mapErr error
 				var numLeavesMapped int
@@ -394,6 +414,7 @@ func (p *IngestionPipeline) StreamBatches(ctx context.Context, fromLeafIdx, targ
 					EndLeafIdx:   endIdx,
 					Count:        uint32(endIdx - startIdx),
 					KeyIndices:   keyIndices,
+					LeafHashes:   subLeafHashes,
 				}
 				bundle.Release()
 
