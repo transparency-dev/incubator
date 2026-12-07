@@ -31,10 +31,32 @@ import (
 	"golang.org/x/mod/sumdb/note"
 )
 
+// ErrWitnessQuorumNotMet is returned when a checkpoint has a valid primary log signature,
+// matching origin, and no corrupted known witness signatures, but fails to satisfy the
+// policy's witness quorum.
+var ErrWitnessQuorumNotMet = errors.New("checkpoint does not satisfy witness quorum")
+
 // Policy verifies a signed checkpoint note against a log and witness trust policy,
 // returning the parsed log.Checkpoint if valid.
 type Policy interface {
 	Verify(checkpoint []byte) (*f_log.Checkpoint, error)
+}
+
+// LogOnlyPolicy is optionally implemented by Policy values that can verify a checkpoint's
+// format, origin, primary log signature, and the integrity of any known witness signatures
+// without requiring the witness quorum to be satisfied.
+type LogOnlyPolicy interface {
+	VerifyLogOnly(checkpoint []byte) (*f_log.Checkpoint, error)
+}
+
+func verifyKnownSignatures(checkpoint []byte, verifiers ...note.Verifier) error {
+	if len(verifiers) == 0 {
+		return nil
+	}
+	if _, err := note.Open(checkpoint, note.VerifierList(verifiers...)); err != nil {
+		return fmt.Errorf("failed to verify known checkpoint signatures: %w", err)
+	}
+	return nil
 }
 
 func validateSignedCheckpointBytes(checkpoint []byte, expectedOrigin string) error {
@@ -71,7 +93,7 @@ func (p *builtPolicy) Origin() string {
 	return p.origin
 }
 
-func (p *builtPolicy) Verify(checkpoint []byte) (*f_log.Checkpoint, error) {
+func (p *builtPolicy) VerifyLogOnly(checkpoint []byte) (*f_log.Checkpoint, error) {
 	if err := validateSignedCheckpointBytes(checkpoint, p.origin); err != nil {
 		return nil, fmt.Errorf("invalid checkpoint format: %w", err)
 	}
@@ -79,8 +101,26 @@ func (p *builtPolicy) Verify(checkpoint []byte) (*f_log.Checkpoint, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to verify log checkpoint: %w", err)
 	}
+	known := make([]note.Verifier, 0, 1+len(p.tlog.Witnesses))
+	known = append(known, p.logV)
+	for _, w := range p.tlog.Witnesses {
+		if w.Verifier != nil {
+			known = append(known, w.Verifier)
+		}
+	}
+	if err := verifyKnownSignatures(checkpoint, known...); err != nil {
+		return nil, err
+	}
+	return cp, nil
+}
+
+func (p *builtPolicy) Verify(checkpoint []byte) (*f_log.Checkpoint, error) {
+	cp, err := p.VerifyLogOnly(checkpoint)
+	if err != nil {
+		return nil, err
+	}
 	if !p.tlog.Satisfied(checkpoint) {
-		return nil, fmt.Errorf("checkpoint does not satisfy witness quorum %q", p.tlog.Quorum)
+		return nil, fmt.Errorf("%w %q", ErrWitnessQuorumNotMet, p.tlog.Quorum)
 	}
 	return cp, nil
 }
@@ -100,11 +140,47 @@ func (p *parsedPolicy) Origin() string {
 	return ""
 }
 
+func (p *parsedPolicy) VerifyLogOnly(checkpoint []byte) (*f_log.Checkpoint, error) {
+	if err := validateSignedCheckpointBytes(checkpoint, p.Origin()); err != nil {
+		return nil, fmt.Errorf("invalid checkpoint format: %w", err)
+	}
+	logOnly := policy.TLogPolicy{
+		Logs:   p.tlog.Logs,
+		Quorum: "none",
+	}
+	cp, err := logOnly.Verify(checkpoint)
+	if err != nil {
+		return nil, err
+	}
+	known := make([]note.Verifier, 0, len(p.tlog.Logs)+len(p.tlog.Witnesses))
+	for _, l := range p.tlog.Logs {
+		if l.Verifier != nil {
+			known = append(known, l.Verifier)
+		}
+	}
+	for _, w := range p.tlog.Witnesses {
+		if w.Verifier != nil {
+			known = append(known, w.Verifier)
+		}
+	}
+	if err := verifyKnownSignatures(checkpoint, known...); err != nil {
+		return nil, err
+	}
+	return cp, nil
+}
+
 func (p *parsedPolicy) Verify(checkpoint []byte) (*f_log.Checkpoint, error) {
 	if err := validateSignedCheckpointBytes(checkpoint, p.Origin()); err != nil {
 		return nil, fmt.Errorf("invalid checkpoint format: %w", err)
 	}
-	return p.tlog.Verify(checkpoint)
+	cp, err := p.tlog.Verify(checkpoint)
+	if err == nil {
+		return cp, nil
+	}
+	if _, logErr := p.VerifyLogOnly(checkpoint); logErr == nil {
+		return nil, fmt.Errorf("%w: %v", ErrWitnessQuorumNotMet, err)
+	}
+	return nil, err
 }
 
 // PolicyOrigin returns the unambiguous expected checkpoint origin bound to p,

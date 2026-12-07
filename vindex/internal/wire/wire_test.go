@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -836,5 +837,124 @@ func TestValidateInputOriginBounds(t *testing.T) {
 		if err := ValidateOutputOrigin(bad); err == nil {
 			t.Fatalf("expected ValidateOutputOrigin(%q) to fail", bad)
 		}
+	}
+}
+
+func TestPolicy_ErrWitnessQuorumNotMetAndVerifyLogOnly(t *testing.T) {
+	skey, vkey, err := note.GenerateKey(rand.Reader, "example.com/outlog")
+	if err != nil {
+		t.Fatalf("GenerateKey(log) failed: %v", err)
+	}
+	logSigner, _ := note.NewSigner(skey)
+	logVerifier, _ := ParseVerifier(vkey)
+
+	otherSKey, _, _ := note.GenerateKey(rand.Reader, "example.com/outlog")
+	otherLogSigner, _ := note.NewSigner(otherSKey)
+
+	w1SKey, w1RawVKey, _ := note.GenerateKey(rand.Reader, "witness.example/w1")
+	w1Signer, _ := f_note.NewSignerForCosignatureV1(w1SKey)
+	w1CosigVKey, _ := f_note.VKeyToCosignatureV1(w1RawVKey)
+	w1Verifier, _ := ParseWitnessVerifier(w1CosigVKey)
+
+	wOldSKey, _, _ := note.GenerateKey(rand.Reader, "witness.example/old")
+	wOldSigner, _ := f_note.NewSignerForCosignatureV1(wOldSKey)
+
+	builtPol, err := BuildPolicy("example.com/outlog", logVerifier, []note.Verifier{w1Verifier}, 1)
+	if err != nil {
+		t.Fatalf("BuildPolicy failed: %v", err)
+	}
+	parsedPol, err := ParsePolicy([]byte(fmt.Sprintf("log %s\nwitness w1 %s\nquorum w1\n", vkey, w1CosigVKey)))
+	if err != nil {
+		t.Fatalf("ParsePolicy failed: %v", err)
+	}
+
+	root := sha256.Sum256([]byte("rewitness-root"))
+	cpText := fmt.Sprintf("example.com/outlog\n12\n%s\n", base64.StdEncoding.EncodeToString(root[:]))
+	wrongOriginText := fmt.Sprintf("other.example/outlog\n12\n%s\n", base64.StdEncoding.EncodeToString(root[:]))
+
+	cpLogOnly, _ := note.Sign(&note.Note{Text: cpText}, logSigner)
+	cpOldWit, _ := note.Sign(&note.Note{Text: cpText}, logSigner, wOldSigner)
+	cpValidWit, _ := note.Sign(&note.Note{Text: cpText}, logSigner, w1Signer)
+	cpWrongLog, _ := note.Sign(&note.Note{Text: cpText}, otherLogSigner)
+	cpWrongOrigin, _ := note.Sign(&note.Note{Text: wrongOriginText}, logSigner)
+
+	// Corrupt a known witness signature on a validly log-signed checkpoint.
+	cpCorruptKnownWit := bytes.Clone(cpValidWit)
+	if idx := bytes.LastIndex(cpCorruptKnownWit, []byte("witness.example/w1 ")); idx < 0 {
+		t.Fatal("failed to locate witness signature line")
+	} else {
+		// Flip one base64 payload character after the key hash prefix.
+		pos := len(cpCorruptKnownWit) - 4
+		if cpCorruptKnownWit[pos] == 'A' {
+			cpCorruptKnownWit[pos] = 'B'
+		} else {
+			cpCorruptKnownWit[pos] = 'A'
+		}
+	}
+
+	for _, polTC := range []struct {
+		name string
+		pol  Policy
+	}{
+		{name: "builtPolicy", pol: builtPol},
+		{name: "parsedPolicy", pol: parsedPol},
+	} {
+		t.Run(polTC.name, func(t *testing.T) {
+			lp, ok := polTC.pol.(LogOnlyPolicy)
+			if !ok {
+				t.Fatalf("%s does not implement LogOnlyPolicy", polTC.name)
+			}
+
+			// Missing witness cosig -> ErrWitnessQuorumNotMet, VerifyLogOnly succeeds.
+			if _, err := polTC.pol.Verify(cpLogOnly); !errors.Is(err, ErrWitnessQuorumNotMet) {
+				t.Errorf("Verify(log-only) err = %v, want ErrWitnessQuorumNotMet", err)
+			}
+			if cp, err := lp.VerifyLogOnly(cpLogOnly); err != nil || cp.Size != 12 {
+				t.Errorf("VerifyLogOnly(log-only) = %+v, err=%v, want size=12", cp, err)
+			}
+
+			// Old/unknown witness cosig -> ErrWitnessQuorumNotMet, VerifyLogOnly succeeds.
+			if _, err := polTC.pol.Verify(cpOldWit); !errors.Is(err, ErrWitnessQuorumNotMet) {
+				t.Errorf("Verify(old-witness) err = %v, want ErrWitnessQuorumNotMet", err)
+			}
+			if cp, err := lp.VerifyLogOnly(cpOldWit); err != nil || cp.Size != 12 {
+				t.Errorf("VerifyLogOnly(old-witness) = %+v, err=%v, want size=12", cp, err)
+			}
+
+			// Valid log + witness -> Verify succeeds.
+			if cp, err := polTC.pol.Verify(cpValidWit); err != nil || cp.Size != 12 {
+				t.Errorf("Verify(valid-wit) = %+v, err=%v, want size=12", cp, err)
+			}
+
+			// Corrupted known witness signature -> MUST NOT return ErrWitnessQuorumNotMet.
+			if _, err := polTC.pol.Verify(cpCorruptKnownWit); err == nil || errors.Is(err, ErrWitnessQuorumNotMet) {
+				t.Errorf("Verify(corrupt-known-witness) err = %v, want non-quorum error", err)
+			}
+			if _, err := lp.VerifyLogOnly(cpCorruptKnownWit); err == nil {
+				t.Error("VerifyLogOnly(corrupt-known-witness) unexpectedly succeeded")
+			}
+
+			// Wrong primary log signer -> MUST NOT return ErrWitnessQuorumNotMet.
+			if _, err := polTC.pol.Verify(cpWrongLog); err == nil || errors.Is(err, ErrWitnessQuorumNotMet) {
+				t.Errorf("Verify(wrong-log-signer) err = %v, want non-quorum error", err)
+			}
+			if _, err := lp.VerifyLogOnly(cpWrongLog); err == nil {
+				t.Error("VerifyLogOnly(wrong-log-signer) unexpectedly succeeded")
+			}
+
+			// Wrong origin -> MUST NOT return ErrWitnessQuorumNotMet.
+			if _, err := polTC.pol.Verify(cpWrongOrigin); err == nil || errors.Is(err, ErrWitnessQuorumNotMet) {
+				t.Errorf("Verify(wrong-origin) err = %v, want non-quorum error", err)
+			}
+		})
+	}
+
+	// Witness-only policy (no log lines) must NOT report ErrWitnessQuorumNotMet.
+	witOnlyPol, err := ParsePolicy([]byte(fmt.Sprintf("witness w1 %s\nquorum w1\n", w1CosigVKey)))
+	if err != nil {
+		t.Fatalf("ParsePolicy(witness-only) failed: %v", err)
+	}
+	if _, err := witOnlyPol.Verify(cpLogOnly); err == nil || errors.Is(err, ErrWitnessQuorumNotMet) {
+		t.Errorf("Verify(witness-only policy) err = %v, want non-quorum error", err)
 	}
 }

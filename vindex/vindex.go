@@ -249,6 +249,24 @@ func (p originBoundPolicy) Verify(raw []byte) (*log.Checkpoint, error) {
 	return cp, nil
 }
 
+func (p originBoundPolicy) VerifyLogOnly(raw []byte) (*log.Checkpoint, error) {
+	lp, ok := p.inner.(wire.LogOnlyPolicy)
+	if !ok {
+		return nil, errors.New("checkpoint policy does not support log-only verification")
+	}
+	cp, err := lp.VerifyLogOnly(raw)
+	if err != nil {
+		return nil, err
+	}
+	if cp == nil || len(cp.Hash) != sha256.Size {
+		return nil, errors.New("checkpoint policy returned invalid checkpoint")
+	}
+	if p.origin != "" && cp.Origin != p.origin {
+		return nil, fmt.Errorf("checkpoint origin %q != expected %q", cp.Origin, p.origin)
+	}
+	return cp, nil
+}
+
 func (p originBoundPolicy) Origin() string { return p.origin }
 
 // Engine encapsulates the Verifiable Index storage, MPT, coordinator, and HTTP handler subsystems.

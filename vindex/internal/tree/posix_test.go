@@ -18,11 +18,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -354,5 +357,171 @@ func TestPOSIXOutputLog_WitnessCosigning_FailClosedAndIdempotentRetry(t *testing
 	}
 	if err := outLog.AwaitQuiescent(ctx); err != nil {
 		t.Fatalf("AwaitQuiescent failed: %v", err)
+	}
+}
+
+func startStatefulMockWitness(t *testing.T, skey string, seenSize *atomic.Uint64, reject *atomic.Bool, calls *atomic.Int64) *httptest.Server {
+	t.Helper()
+	signer, err := f_note.NewSignerForCosignatureV1(skey)
+	if err != nil {
+		t.Fatalf("NewSignerForCosignatureV1 failed: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls != nil {
+			calls.Add(1)
+		}
+		if reject != nil && reject.Load() {
+			http.Error(w, "witness unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		reqBody, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		headerBlock, cpNote, ok := bytes.Cut(reqBody, []byte("\n\n"))
+		if !ok {
+			http.Error(w, "missing blank line", http.StatusBadRequest)
+			return
+		}
+		firstLine, _, _ := bytes.Cut(headerBlock, []byte("\n"))
+		oldStr, ok := strings.CutPrefix(string(firstLine), "old ")
+		if !ok {
+			http.Error(w, "missing old size line", http.StatusBadRequest)
+			return
+		}
+		oldSize, err := strconv.ParseUint(strings.TrimSpace(oldStr), 10, 64)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if seenSize != nil {
+			cur := seenSize.Load()
+			if oldSize != cur {
+				w.Header().Set("Content-Type", "text/x.tlog.size")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = fmt.Fprintf(w, "%d\n", cur)
+				return
+			}
+		}
+		cpBody, _, ok := bytes.Cut(cpNote, []byte("\n\n"))
+		if !ok {
+			http.Error(w, "malformed note", http.StatusBadRequest)
+			return
+		}
+		parsedCP, err := wire.ParseCheckpointHeader(cpBody)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		signed, err := note.Sign(&note.Note{Text: string(cpBody) + "\n"}, signer)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if seenSize != nil {
+			seenSize.Store(parsedCP.Size)
+		}
+		_, sigBlock, _ := bytes.Cut(signed, []byte("\n\n"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(sigBlock)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestPOSIXOutputLog_RepublishCheckpoint_AdoptsWitnessAndHandles409(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	signer, logVerifier := newTestSignerAndVerifier(t)
+
+	// Phase 1: create unwitnessed Output Log with 2 entries.
+	log1, err := tree.NewPOSIXOutputLog(ctx, dir, signer)
+	if err != nil {
+		t.Fatalf("NewPOSIXOutputLog(phase1) failed: %v", err)
+	}
+	if _, _, err := log1.Append(ctx, []byte("leaf-0")); err != nil {
+		t.Fatalf("Append(0) failed: %v", err)
+	}
+	if _, _, err := log1.Append(ctx, []byte("leaf-1")); err != nil {
+		t.Fatalf("Append(1) failed: %v", err)
+	}
+	if err := log1.Close(); err != nil {
+		t.Fatalf("log1.Close failed: %v", err)
+	}
+
+	// Phase 2: reopen with a stateful witness (starts at seenSize=0, so old=2 gets 409 text/x.tlog.size).
+	var seenSize atomic.Uint64
+	var reject atomic.Bool
+	var calls atomic.Int64
+	w1Srv := startStatefulMockWitness(t, testWit1SKey, &seenSize, &reject, &calls)
+
+	wg, err := tree.BuildWitnessGroup([]string{w1Srv.URL}, []string{testWit1VKey})
+	if err != nil {
+		t.Fatalf("BuildWitnessGroup failed: %v", err)
+	}
+	wit1V, _ := wire.ParseWitnessVerifier(testWit1VKey)
+	pol, err := wire.BuildPolicy(signer.Name(), logVerifier, []note.Verifier{wit1V}, 1)
+	if err != nil {
+		t.Fatalf("BuildPolicy failed: %v", err)
+	}
+
+	log2, err := tree.NewPOSIXOutputLog(ctx, dir, signer, tree.WithWitnessGroup(wg))
+	if err != nil {
+		t.Fatalf("NewPOSIXOutputLog(phase2) failed: %v", err)
+	}
+	defer func() { _ = log2.Close() }()
+
+	initialCP, err := log2.Checkpoint(ctx)
+	if err != nil {
+		t.Fatalf("Checkpoint() failed: %v", err)
+	}
+	if _, err := pol.Verify(initialCP); !errors.Is(err, wire.ErrWitnessQuorumNotMet) {
+		t.Fatalf("initial pol.Verify err = %v, want ErrWitnessQuorumNotMet", err)
+	}
+	parsedCP, err := wire.ParseCheckpointHeader(initialCP)
+	if err != nil || parsedCP.Size != 2 {
+		t.Fatalf("ParseCheckpointHeader = %+v, err=%v, want size 2", parsedCP, err)
+	}
+
+	// Mismatched size must be rejected without touching witnesses.
+	if _, err := log2.RepublishCheckpoint(ctx, 99, parsedCP.Hash); err == nil {
+		t.Fatal("expected RepublishCheckpoint with wrong size to fail")
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("witness calls on wrong size = %d, want 0", calls.Load())
+	}
+
+	// Witness unavailable -> fail closed.
+	reject.Store(true)
+	if _, err := log2.RepublishCheckpoint(ctx, parsedCP.Size, parsedCP.Hash); err == nil {
+		t.Fatal("expected RepublishCheckpoint to fail closed during witness outage")
+	}
+	reject.Store(false)
+
+	// Witness available -> 409 calibration (old 2 -> 409 0 -> retry old 0) succeeds and persists witnessed checkpoint.
+	newCP, err := log2.RepublishCheckpoint(ctx, parsedCP.Size, parsedCP.Hash)
+	if err != nil {
+		t.Fatalf("RepublishCheckpoint failed: %v", err)
+	}
+	verifiedCP, err := pol.Verify(newCP)
+	if err != nil || verifiedCP.Size != 2 || !bytes.Equal(verifiedCP.Hash, parsedCP.Hash) {
+		t.Fatalf("pol.Verify(newCP) = %+v, err=%v, want size 2 matching root", verifiedCP, err)
+	}
+	persistedCP, err := log2.Checkpoint(ctx)
+	if err != nil {
+		t.Fatalf("Checkpoint() after republish failed: %v", err)
+	}
+	if _, err := pol.Verify(persistedCP); err != nil {
+		t.Fatalf("pol.Verify(persistedCP) failed: %v", err)
+	}
+	if seenSize.Load() != 2 {
+		t.Fatalf("witness seenSize = %d, want 2", seenSize.Load())
+	}
+
+	// Rollback (witness reports larger size > 2) must fail closed.
+	seenSize.Store(5)
+	if _, err := log2.RepublishCheckpoint(ctx, parsedCP.Size, parsedCP.Hash); err == nil {
+		t.Fatal("expected RepublishCheckpoint to fail closed when witness reports larger tree size")
 	}
 }

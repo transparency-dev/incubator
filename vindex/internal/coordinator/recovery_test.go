@@ -16,6 +16,7 @@ package coordinator
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -30,6 +31,7 @@ import (
 	"testing"
 
 	"github.com/transparency-dev/formats/log"
+	f_note "github.com/transparency-dev/formats/note"
 	"github.com/transparency-dev/incubator/vindex/internal/ingest"
 	"github.com/transparency-dev/incubator/vindex/internal/kvstore"
 	"github.com/transparency-dev/incubator/vindex/internal/mpt"
@@ -769,4 +771,183 @@ func TestGenesisBackfill_BootstrapCoarseCheckpointAndDirtyCrashReplay(t *testing
 	if stateB == nil || stateB.MPTRoot != refState.MPTRoot {
 		t.Fatalf("recovered final MPTRoot %x != clean reference MPTRoot %x", stateB.MPTRoot, refState.MPTRoot)
 	}
+}
+
+type republishingMemoryOutputLog struct {
+	*memoryOutputLog
+	republishSigners []note.Signer
+	republishErr     error
+	republishCalls   int
+	overrideRawCP    []byte
+}
+
+func (r *republishingMemoryOutputLog) Checkpoint(ctx context.Context) ([]byte, error) {
+	r.mu.Lock()
+	if len(r.overrideRawCP) > 0 {
+		cp := slices.Clone(r.overrideRawCP)
+		r.mu.Unlock()
+		return cp, nil
+	}
+	r.mu.Unlock()
+	return r.memoryOutputLog.Checkpoint(ctx)
+}
+
+func (r *republishingMemoryOutputLog) RepublishCheckpoint(_ context.Context, size uint64, root []byte) ([]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.republishCalls++
+	if r.republishErr != nil {
+		return nil, r.republishErr
+	}
+	if uint64(len(r.leaves)) != size {
+		return nil, fmt.Errorf("size mismatch: got %d, want %d", size, len(r.leaves))
+	}
+	body := fmt.Sprintf("%s\n%d\n%s\n", r.origin, size, base64.StdEncoding.EncodeToString(root))
+	rawCP, err := note.Sign(&note.Note{Text: body}, r.republishSigners...)
+	if err != nil {
+		return nil, err
+	}
+	r.overrideRawCP = rawCP
+	return rawCP, nil
+}
+
+func TestRecovery_StartupRewitness_SuccessFailClosedAndLocalCorruptionGuards(t *testing.T) {
+	ctx := context.Background()
+	outOrigin := "example.com/outputlog"
+
+	outSKey, outVKey, err := note.GenerateKey(rand.Reader, outOrigin)
+	if err != nil {
+		t.Fatalf("GenerateKey(out) failed: %v", err)
+	}
+	outSigner, _ := note.NewSigner(outSKey)
+	outVerifier, _ := note.NewVerifier(outVKey)
+
+	rogueSKey, _, _ := note.GenerateKey(rand.Reader, outOrigin)
+	rogueSigner, _ := note.NewSigner(rogueSKey)
+
+	wSKey, wRawVKey, _ := note.GenerateKey(rand.Reader, "witness.example/w1")
+	wSigner, _ := f_note.NewSignerForCosignatureV1(wSKey)
+	wCosigVKey, _ := f_note.VKeyToCosignatureV1(wRawVKey)
+	wVerifier, _ := f_note.NewVerifier(wCosigVKey)
+
+	outPolicy, err := wire.BuildPolicy(outOrigin, outVerifier, []note.Verifier{wVerifier}, 1)
+	if err != nil {
+		t.Fatalf("BuildPolicy failed: %v", err)
+	}
+
+	setupUnwitnessed := func(t *testing.T, cpSigners []note.Signer) (*testEnv, *republishingMemoryOutputLog, *tree.ServingState) {
+		t.Helper()
+		env := newTestEnv(t)
+		repubLog := &republishingMemoryOutputLog{
+			memoryOutputLog:  env.outLog,
+			republishSigners: []note.Signer{outSigner, wSigner},
+		}
+		repubLog.signers = cpSigners
+		pub := tree.NewOutputPublisher(env.mpt, repubLog)
+		env.pub = pub
+
+		res, err := env.indexer.IndexMappedBatch(ctx, makeMappedBatch(env.fetcher.leaves, 0, 50), nil, 0)
+		if err != nil {
+			t.Fatalf("IndexMappedBatch failed: %v", err)
+		}
+		root50 := testBatchRoot(env.fetcher.leaves[:50])
+		inCP := &log.Checkpoint{Origin: "example.com/inputlog", Size: 50, Hash: root50[:]}
+		st, err := pub.PublishKeyBatch(ctx, res.ModifiedKeyValueRoots, inCP)
+		if err != nil {
+			t.Fatalf("PublishKeyBatch failed: %v", err)
+		}
+		return env, repubLog, st
+	}
+
+	t.Run("rewitnesses_unwitnessed_checkpoint_and_promotes_serving_state", func(t *testing.T) {
+		env, repubLog, wantState := setupUnwitnessed(t, []note.Signer{outSigner})
+		freshPub := tree.NewOutputPublisher(env.mpt, repubLog)
+		freshPub.SetOutputLogPolicy(outPolicy)
+		coord := env.newCoord(func(c *Config) {
+			c.OutputLog = repubLog
+			c.Publisher = freshPub
+		})
+		if err := coord.Recover(ctx); err != nil {
+			t.Fatalf("Recover failed: %v", err)
+		}
+		if repubLog.republishCalls != 1 {
+			t.Fatalf("republishCalls = %d, want 1", repubLog.republishCalls)
+		}
+		got := freshPub.GetServingState()
+		if got == nil || got.InputLogSize != 50 || got.MPTRoot != wantState.MPTRoot {
+			t.Fatalf("ServingState = %+v, want size=50 root=%x", got, wantState.MPTRoot)
+		}
+		if _, err := outPolicy.Verify(got.RawCheckpoint); err != nil {
+			t.Fatalf("promoted ServingState checkpoint failed policy verification: %v", err)
+		}
+
+		// Warm start on already-witnessed checkpoint must NOT call RepublishCheckpoint again.
+		warmPub := tree.NewOutputPublisher(env.mpt, repubLog)
+		warmPub.SetOutputLogPolicy(outPolicy)
+		warmCoord := env.newCoord(func(c *Config) {
+			c.OutputLog = repubLog
+			c.Publisher = warmPub
+		})
+		if err := warmCoord.Recover(ctx); err != nil {
+			t.Fatalf("warm Recover failed: %v", err)
+		}
+		if repubLog.republishCalls != 1 {
+			t.Fatalf("republishCalls after warm start = %d, want 1 (no extra witness calls)", repubLog.republishCalls)
+		}
+	})
+
+	t.Run("fails_closed_when_witness_republish_errors", func(t *testing.T) {
+		env, repubLog, _ := setupUnwitnessed(t, []note.Signer{outSigner})
+		repubLog.republishErr = errors.New("witness quorum unreachable")
+
+		freshPub := tree.NewOutputPublisher(env.mpt, repubLog)
+		freshPub.SetOutputLogPolicy(outPolicy)
+		coord := env.newCoord(func(c *Config) {
+			c.OutputLog = repubLog
+			c.Publisher = freshPub
+		})
+		if err := coord.Recover(ctx); err == nil {
+			t.Fatal("expected Recover to fail closed when witness republish fails")
+		}
+		if freshPub.GetServingState() != nil {
+			t.Fatal("ServingState must remain nil when witness republish fails")
+		}
+	})
+
+	t.Run("corrupted_mpt_fails_hard_without_calling_republish", func(t *testing.T) {
+		env, repubLog, _ := setupUnwitnessed(t, []note.Signer{outSigner})
+		// Tamper local MPT at same persisted size so root mismatches Output Log tip.
+		_, _ = env.mpt.CommitKeysWithVersion(map[string][32]byte{"tampered": sha256.Sum256([]byte("bad"))}, 50)
+		_ = env.mpt.Persist()
+
+		freshPub := tree.NewOutputPublisher(env.mpt, repubLog)
+		freshPub.SetOutputLogPolicy(outPolicy)
+		coord := env.newCoord(func(c *Config) {
+			c.OutputLog = repubLog
+			c.Publisher = freshPub
+		})
+		if err := coord.Recover(ctx); !errors.Is(err, errRootMismatch) {
+			t.Fatalf("Recover err = %v, want errRootMismatch", err)
+		}
+		if repubLog.republishCalls != 0 {
+			t.Fatalf("republishCalls on MPT mismatch = %d, want 0", repubLog.republishCalls)
+		}
+	})
+
+	t.Run("wrong_primary_log_signer_fails_hard_without_calling_republish", func(t *testing.T) {
+		env, repubLog, _ := setupUnwitnessed(t, []note.Signer{rogueSigner})
+
+		freshPub := tree.NewOutputPublisher(env.mpt, repubLog)
+		freshPub.SetOutputLogPolicy(outPolicy)
+		coord := env.newCoord(func(c *Config) {
+			c.OutputLog = repubLog
+			c.Publisher = freshPub
+		})
+		if err := coord.Recover(ctx); err == nil {
+			t.Fatal("expected Recover to reject checkpoint signed by wrong primary key")
+		}
+		if repubLog.republishCalls != 0 {
+			t.Fatalf("republishCalls on wrong primary key = %d, want 0", repubLog.republishCalls)
+		}
+	})
 }

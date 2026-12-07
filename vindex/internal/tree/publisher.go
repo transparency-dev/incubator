@@ -101,6 +101,32 @@ func (p *OutputPublisher) VerifyCheckpoint(rawCP []byte) (*log.Checkpoint, error
 	return outCP, nil
 }
 
+// VerifyCheckpointLogOnly verifies a raw Output Log checkpoint's format, origin, primary log
+// signature, and any known witness signatures without requiring the configured witness quorum
+// to be satisfied.
+func (p *OutputPublisher) VerifyCheckpointLogOnly(rawCP []byte) (*log.Checkpoint, error) {
+	p.mu.RLock()
+	outPolicy := p.outputLogPolicy
+	p.mu.RUnlock()
+
+	if outPolicy == nil {
+		outCP, err := wire.ParseCheckpointHeader(rawCP)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse output log checkpoint: %w", err)
+		}
+		return outCP, nil
+	}
+	lp, ok := outPolicy.(wire.LogOnlyPolicy)
+	if !ok {
+		return nil, errors.New("output log policy does not support log-only verification")
+	}
+	outCP, err := lp.VerifyLogOnly(rawCP)
+	if err != nil {
+		return nil, fmt.Errorf("failed to verify output log checkpoint signature: %w", err)
+	}
+	return outCP, nil
+}
+
 // SetInputOrigin sets the Input Log origin string committed in Output Log leaves.
 func (p *OutputPublisher) SetInputOrigin(origin string) {
 	p.mu.Lock()
