@@ -72,8 +72,15 @@ type consistencyProver interface {
 
 const (
 	defaultCommitBatchSize          uint64 = 16384
-	defaultCoarseCheckpointInterval uint64 = 50_000_000
-	defaultBackfillMaxPendingKeys   uint64 = 50_000_000
+	defaultCoarseCheckpointInterval uint64 = 10_000_000
+	defaultBackfillMaxPendingKeys   uint64 = 2_000_000
+
+	// largeBackfillWarningThreshold is the remaining Genesis Backfill leaf count at which
+	// small-machine backfill defaults trigger a one-time tuning hint log.
+	largeBackfillWarningThreshold uint64 = 50_000_000
+	// coarseFlushWarningThreshold is the number of coarse MPT checkpoints in a single
+	// Genesis Backfill run before logging a one-time tuning hint under small-machine bounds.
+	coarseFlushWarningThreshold uint64 = 5
 )
 
 // Config configures a Coordinator instance.
@@ -755,6 +762,27 @@ func (c *Coordinator) verifyInputCheckpointProgression(ctx context.Context, targ
 	return persistedTargetRaw, nil
 }
 
+func (c *Coordinator) backfillTuningWarning(remainingLeaves, coarseFlushCount uint64) string {
+	usingSmallBounds := c.coarseCheckpointInterval <= defaultCoarseCheckpointInterval ||
+		c.backfillMaxPendingKeys <= defaultBackfillMaxPendingKeys
+	if !usingSmallBounds {
+		return ""
+	}
+	if remainingLeaves >= largeBackfillWarningThreshold {
+		return fmt.Sprintf(
+			"Genesis backfill spans %d leaves with small-machine defaults (coarse_checkpoint_interval=%d, backfill_max_pending_keys=%d); on hosts with more RAM, consider raising --coarse_checkpoint_interval, --backfill_max_pending_keys, --db_cache_size_mb, --db_memtable_size_mb, --db_max_concurrent_compactions, and --kv_chunk_cache_size (see vindex/QUICKSTART.md).",
+			remainingLeaves, c.coarseCheckpointInterval, c.backfillMaxPendingKeys,
+		)
+	}
+	if coarseFlushCount >= coarseFlushWarningThreshold {
+		return fmt.Sprintf(
+			"Genesis backfill has triggered %d coarse MPT checkpoints under current bounds (coarse_checkpoint_interval=%d, backfill_max_pending_keys=%d); if this host has spare RAM, consider raising --backfill_max_pending_keys, --coarse_checkpoint_interval, and Pebble cache/memtable flags to reduce checkpoint overhead (see vindex/QUICKSTART.md).",
+			coarseFlushCount, c.coarseCheckpointInterval, c.backfillMaxPendingKeys,
+		)
+	}
+	return ""
+}
+
 func (c *Coordinator) indexToTarget(ctx context.Context, startLogSize uint64, targetCP *ingest.Checkpoint, genesisBackfill bool) error {
 	if startLogSize >= targetCP.Size {
 		// Bootstrap at targetCP.Size == from (empty indexed range [from, from)): advance m_kv_size to targetCP.Size
@@ -784,10 +812,19 @@ func (c *Coordinator) indexToTarget(ctx context.Context, startLogSize uint64, ta
 	lastCheckpointLeaf := c.mptMgr.PersistedSize()
 	lastIndexedSize := startLogSize
 	leavesSinceCheckpoint := uint64(0)
+	var coarseFlushCount uint64
+	warnedSmallTuning := false
 	flushFailed := false
 	startTime := time.Now()
 	lastLogSize := startLogSize
 	const logInterval = uint64(100_000)
+
+	if genesisBackfill {
+		if msg := c.backfillTuningWarning(targetCP.Size-startLogSize, 0); msg != "" {
+			klog.Warning(msg)
+			warnedSmallTuning = true
+		}
+	}
 
 	modifiedValueRoots := make(map[string][sha256.Size]byte)
 
@@ -847,6 +884,13 @@ func (c *Coordinator) indexToTarget(ctx context.Context, startLogSize uint64, ta
 				if err := flushCoarseCheckpoint(res.NewKVSize); err != nil {
 					flushFailed = true
 					return err
+				}
+				coarseFlushCount++
+				if !warnedSmallTuning {
+					if msg := c.backfillTuningWarning(0, coarseFlushCount); msg != "" {
+						klog.Warning(msg)
+						warnedSmallTuning = true
+					}
 				}
 			}
 		}
