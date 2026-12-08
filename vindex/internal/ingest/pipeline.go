@@ -17,6 +17,7 @@ package ingest
 import (
 	"container/heap"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"runtime"
@@ -40,6 +41,7 @@ type IngestionPipeline struct {
 	bundleSize        uint64
 	bundleTimeout     time.Duration
 	chanCap           int
+	computeLeafHashes bool
 }
 
 // DefaultPipelineChannelCapacity calculates the recommended buffer capacity for ingestion channels.
@@ -91,6 +93,18 @@ func (p *IngestionPipeline) SetChannelCapacity(c int) {
 		c = 1
 	}
 	p.chanCap = c
+}
+
+// SetComputeLeafHashes configures the pipeline to populate MappedBatch.LeafHashes
+// for each emitted batch (using precomputed LeafBundle.LeafHashes when present, or
+// computing RFC 6962 leaf hashes—via sunlight.ReadTileLeaf for Static-CT fetchers or
+// SHA-256(0x00 || leaf) for standard logs—otherwise).
+func (p *IngestionPipeline) SetComputeLeafHashes(enable bool) {
+	p.computeLeafHashes = enable
+}
+
+type staticCTChecker interface {
+	isStaticCTMode() bool
 }
 
 // SetFetchWorkers sets the number of concurrent tile fetch worker goroutines.
@@ -162,6 +176,11 @@ func (p *IngestionPipeline) StreamBatches(ctx context.Context, fromLeafIdx, targ
 	batchBundles := p.fetchBatchBundles
 	if batchBundles == 0 {
 		batchBundles = uint64(DefaultFetchBatchBundles())
+	}
+	computeLeafHashes := p.computeLeafHashes
+	isStaticCT := false
+	if sc, ok := p.fetcher.(staticCTChecker); ok {
+		isStaticCT = sc.isStaticCTMode()
 	}
 
 	for w := 0; w < numFetchWorkers; w++ {
@@ -257,7 +276,7 @@ func (p *IngestionPipeline) StreamBatches(ctx context.Context, fromLeafIdx, targ
 							return
 						}
 						for i, b := range bundles {
-							if p.cache != nil {
+							if p.cache != nil && !b.unauthenticated {
 								if err := p.cache.PutBundle(b); err != nil {
 									for _, rem := range bundles[i:] {
 										rem.Release()
@@ -342,7 +361,29 @@ func (p *IngestionPipeline) StreamBatches(ctx context.Context, fromLeafIdx, targ
 					bundleCtx, bundleCancel = context.WithTimeout(workerCtx, p.bundleTimeout)
 				}
 
-				subLeaves := bundle.Leaves[startIdx-bundle.StartLeafIdx : endIdx-bundle.StartLeafIdx]
+				subOff := startIdx - bundle.StartLeafIdx
+				subEnd := endIdx - bundle.StartLeafIdx
+				subLeaves := bundle.Leaves[subOff:subEnd]
+				var subLeafHashes [][sha256.Size]byte
+				if computeLeafHashes {
+					if uint64(len(bundle.LeafHashes)) == uint64(len(bundle.Leaves)) {
+						subLeafHashes = make([][sha256.Size]byte, subEnd-subOff)
+						copy(subLeafHashes, bundle.LeafHashes[subOff:subEnd])
+					} else if isStaticCT {
+						var hashErr error
+						subLeafHashes, hashErr = hashStaticCTLeaves(subLeaves)
+						if hashErr != nil {
+							if bundleCancel != nil {
+								bundleCancel()
+							}
+							bundle.Release()
+							recordError(fmt.Errorf("failed to hash static-ct leaves on bundle %d: %w", bundle.BundleIdx, hashErr))
+							return
+						}
+					} else {
+						subLeafHashes = hashStandardLeaves(subLeaves)
+					}
+				}
 				keyIndices := make(map[string][]uint64, len(subLeaves))
 				var mapErr error
 				var numLeavesMapped int
@@ -394,6 +435,7 @@ func (p *IngestionPipeline) StreamBatches(ctx context.Context, fromLeafIdx, targ
 					EndLeafIdx:   endIdx,
 					Count:        uint32(endIdx - startIdx),
 					KeyIndices:   keyIndices,
+					LeafHashes:   subLeafHashes,
 				}
 				bundle.Release()
 

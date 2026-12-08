@@ -43,10 +43,12 @@ type Checkpoint struct {
 
 // LeafBundle contains a chunk of contiguous raw leaves from the Input Log.
 type LeafBundle struct {
-	BundleIdx    uint64
-	StartLeafIdx uint64
-	Leaves       [][]byte
-	pooledBuf    *pooledBuffer
+	BundleIdx       uint64
+	StartLeafIdx    uint64
+	Leaves          [][]byte
+	LeafHashes      [][sha256.Size]byte
+	pooledBuf       *pooledBuffer
+	unauthenticated bool
 }
 
 // Release decrements the reference count of the underlying pooled buffer, returning it to pool on zero.
@@ -63,6 +65,7 @@ type MappedBatch struct {
 	EndLeafIdx   uint64
 	Count        uint32
 	KeyIndices   map[string][]uint64
+	LeafHashes   [][sha256.Size]byte
 }
 
 // Merge combines another MappedBatch into this one.
@@ -84,6 +87,9 @@ func (b *MappedBatch) Merge(other *MappedBatch) {
 		for k, indices := range other.KeyIndices {
 			b.KeyIndices[k] = append(b.KeyIndices[k], indices...)
 		}
+	}
+	if len(other.LeafHashes) > 0 {
+		b.LeafHashes = append(b.LeafHashes, other.LeafHashes...)
 	}
 	if otherEnd > b.EndLeafIdx {
 		b.EndLeafIdx = otherEnd
