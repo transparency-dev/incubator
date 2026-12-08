@@ -17,12 +17,13 @@ package vindex_test
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	mathrand "math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -75,10 +76,14 @@ func testMPTDir(rootDir, sub string) string {
 	return filepath.Join(rootDir, sub)
 }
 
+func deterministicRand(label string) *mathrand.ChaCha8 {
+	return mathrand.NewChaCha8(sha256.Sum256([]byte(label)))
+}
+
 func newBaseEngineSetup(t *testing.T) (vindex.StorageConfig, note.Signer) {
 	t.Helper()
 	rootDir := t.TempDir()
-	outSKey, _, err := note.GenerateKey(rand.Reader, "test.outputlog")
+	outSKey, _, err := note.GenerateKey(deterministicRand(t.Name()+"/base-outlog"), "test.outputlog")
 	if err != nil {
 		t.Fatalf("GenerateKey failed: %v", err)
 	}
@@ -176,7 +181,8 @@ func TestEngine_Lifecycle_EndToEndIngestionAndLookup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	inSKey, inVKey, err := note.GenerateKey(rand.Reader, "test.inputlog")
+	rng := deterministicRand(t.Name())
+	inSKey, inVKey, err := note.GenerateKey(rng, "test.inputlog")
 	if err != nil {
 		t.Fatalf("failed to generate input log key: %v", err)
 	}
@@ -187,7 +193,7 @@ func TestEngine_Lifecycle_EndToEndIngestionAndLookup(t *testing.T) {
 		t.Fatalf("SingleKeyPolicy(in) failed: %v", err)
 	}
 
-	outSKey, outVKey, err := note.GenerateKey(rand.Reader, "test.outputlog")
+	outSKey, outVKey, err := note.GenerateKey(rng, "test.outputlog")
 	if err != nil {
 		t.Fatalf("failed to generate output log key: %v", err)
 	}
@@ -458,8 +464,9 @@ func TestEngine_HandlersLifecycleAndValidation(t *testing.T) {
 		}
 
 		// Multi-log InputLogPolicy requires explicit WithInputOrigin and rejects checkpoints signed by another log in the policy.
-		skeyA, vkeyA, _ := note.GenerateKey(rand.Reader, "multi.log.a")
-		_, vkeyB, _ := note.GenerateKey(rand.Reader, "multi.log.b")
+		rng := deterministicRand(t.Name())
+		skeyA, vkeyA, _ := note.GenerateKey(rng, "multi.log.a")
+		_, vkeyB, _ := note.GenerateKey(rng, "multi.log.b")
 		multiPol, err := client.ParsePolicy([]byte("log " + vkeyA + "\nlog " + vkeyB + "\nquorum none\n"))
 		if err != nil {
 			t.Fatalf("ParsePolicy(multi) failed: %v", err)
@@ -536,9 +543,10 @@ func TestEngine_HandlersLifecycleAndValidation(t *testing.T) {
 
 	t.Run("config_validation_errors", func(t *testing.T) {
 		rootDir := t.TempDir()
-		outSKey, outVKey, _ := note.GenerateKey(rand.Reader, "test.out")
+		rng := deterministicRand(t.Name())
+		outSKey, outVKey, _ := note.GenerateKey(rng, "test.out")
 		outSigner, _ := note.NewSigner(outSKey)
-		_, otherVKey, _ := note.GenerateKey(rand.Reader, "other.origin")
+		_, otherVKey, _ := note.GenerateKey(rng, "other.origin")
 		otherVerifier, _ := note.NewVerifier(otherVKey)
 		singleInPol, _ := client.SingleKeyPolicy("test.in", otherVerifier)
 
@@ -667,7 +675,7 @@ func TestEngine_HandlersLifecycleAndValidation(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
-		inSKey, inVKey, err := note.GenerateKey(rand.Reader, "test.halt.in")
+		inSKey, inVKey, err := note.GenerateKey(deterministicRand(t.Name()), "test.halt.in")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -841,7 +849,8 @@ func TestEngine_EmptyTileCacheDirAndTuningOptions(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	inSKey, inVKey, err := note.GenerateKey(rand.Reader, "test.nocache.in")
+	rng := deterministicRand(t.Name())
+	inSKey, inVKey, err := note.GenerateKey(rng, "test.nocache.in")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -852,7 +861,7 @@ func TestEngine_EmptyTileCacheDirAndTuningOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	outSKey, outVKey, err := note.GenerateKey(rand.Reader, "test.nocache.out")
+	outSKey, outVKey, err := note.GenerateKey(rng, "test.nocache.out")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -908,7 +917,7 @@ func TestEngine_EmptyTileCacheDirAndTuningOptions(t *testing.T) {
 
 func startE2EMockWitness(t *testing.T, name string, reject *atomic.Bool, calls *atomic.Int64) (*httptest.Server, string) {
 	t.Helper()
-	skey, rawVKey, err := note.GenerateKey(rand.Reader, name)
+	skey, rawVKey, err := note.GenerateKey(deterministicRand(t.Name()+"/"+name), name)
 	if err != nil {
 		t.Fatalf("GenerateKey(%s) failed: %v", name, err)
 	}
@@ -985,7 +994,8 @@ func TestEngine_StartupRewitness_Phase1ToPhase2AndWitnessRotation(t *testing.T) 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	inSKey, inVKey, err := note.GenerateKey(rand.Reader, "test.rewit.in")
+	rng := deterministicRand(t.Name())
+	inSKey, inVKey, err := note.GenerateKey(rng, "test.rewit.in")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -996,7 +1006,7 @@ func TestEngine_StartupRewitness_Phase1ToPhase2AndWitnessRotation(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	outSKey, outVKey, err := note.GenerateKey(rand.Reader, "test.rewit.out")
+	outSKey, outVKey, err := note.GenerateKey(rng, "test.rewit.out")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1151,18 +1161,24 @@ func TestEngine_StartupRewitness_Phase1ToPhase2AndWitnessRotation(t *testing.T) 
 	if err != nil {
 		t.Fatalf("ReadFile(checkpoint) failed: %v", err)
 	}
-	tampered := bytes.Replace(rawCP, []byte("test.rewit.out\n1\n"), []byte("test.rewit.out\n1\n"), 1)
-	if idx := bytes.Index(tampered, []byte("— test.rewit.out ")); idx < 0 {
+	tampered := bytes.Clone(rawCP)
+	const primarySigPrefix = "— test.rewit.out "
+	idx := bytes.Index(tampered, []byte(primarySigPrefix))
+	if idx < 0 {
 		t.Fatalf("primary signature line not found in %q", string(tampered))
-	} else {
-		// Flip one byte in the base64 signature payload.
-		pos := idx + len("— test.rewit.out ") + 10
-		if tampered[pos] == 'A' {
-			tampered[pos] = 'B'
-		} else {
-			tampered[pos] = 'A'
-		}
 	}
+	b64Start := idx + len(primarySigPrefix)
+	nl := bytes.IndexByte(tampered[b64Start:], '\n')
+	if nl < 0 {
+		t.Fatalf("unterminated primary signature line in %q", string(tampered))
+	}
+	rawSig, err := base64.StdEncoding.DecodeString(string(tampered[b64Start : b64Start+nl]))
+	if err != nil || len(rawSig) <= 4 {
+		t.Fatalf("failed to decode primary signature: len=%d err=%v", len(rawSig), err)
+	}
+	rawSig[len(rawSig)-1] ^= 0xff
+	corruptB64 := base64.StdEncoding.EncodeToString(rawSig)
+	tampered = slices.Concat(tampered[:b64Start], []byte(corruptB64), tampered[b64Start+nl:])
 	if err := os.WriteFile(cpPath, tampered, 0o644); err != nil {
 		t.Fatalf("WriteFile(tampered checkpoint) failed: %v", err)
 	}
