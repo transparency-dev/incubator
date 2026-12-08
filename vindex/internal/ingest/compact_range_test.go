@@ -997,3 +997,98 @@ func TestTiledFetcher_ConsistencyProof_TileCaching(t *testing.T) {
 		t.Fatalf("expected cache len=2 (retained upper tile + newly inserted tile), got %d", cacheLen)
 	}
 }
+
+func TestTiledFetcher_VerifyConsistency_EvictsPoisonedUpperTile(t *testing.T) {
+	ctx := context.Background()
+	const totalLeaves = 600
+	base := newPrunedMemTiledReader(t, totalLeaves, 0)
+
+	rf := compact.RangeFactory{Hash: rfc6962.DefaultHasher.HashChildren}
+	cr := rf.NewEmptyRange(0)
+	for i := range uint64(300) {
+		if err := cr.Append(base.leafHashes[i][:], nil); err != nil {
+			t.Fatalf("cr.Append(%d): %v", i, err)
+		}
+	}
+	r300Bytes, err := cr.GetRootHash(nil)
+	if err != nil {
+		t.Fatalf("GetRootHash(300): %v", err)
+	}
+	var root300 [sha256.Size]byte
+	copy(root300[:], r300Bytes)
+
+	var corruptOnce atomic.Bool
+	var corruptAlways atomic.Bool
+	var tileReads atomic.Int64
+	reader := &mockTiledReader{
+		readTileFn: func(ctx context.Context, l, i uint64, p uint8) ([]byte, error) {
+			tileReads.Add(1)
+			data, err := base.ReadTile(ctx, l, i, p)
+			if err != nil {
+				return nil, err
+			}
+			if corruptAlways.Load() || (corruptOnce.CompareAndSwap(true, false)) {
+				tampered := bytes.Clone(data)
+				tampered[0] ^= 0xff
+				return tampered, nil
+			}
+			return data, nil
+		},
+	}
+
+	tf := NewTiledFetcherWithReader(reader, nil, "test-log")
+	tf.SetTreeState(totalLeaves, base.root)
+
+	// 1. Transient corrupted tile on first read must be evicted and retried once cleanly.
+	corruptOnce.Store(true)
+	if err := tf.VerifyConsistency(ctx, 300, root300, totalLeaves, base.root); err != nil {
+		t.Fatalf("VerifyConsistency failed to recover from transient corrupt tile: %v", err)
+	}
+
+	// 2. Persistent corrupt tile must fail with ErrInvalidConsistencyProof and leave cache evicted.
+	tf.upperTileMu.Lock()
+	tf.upperTiles = nil
+	tf.upperTileMu.Unlock()
+	corruptAlways.Store(true)
+	if err := tf.VerifyConsistency(ctx, 300, root300, totalLeaves, base.root); !errors.Is(err, ErrInvalidConsistencyProof) {
+		t.Fatalf("VerifyConsistency(persistent corrupt) err = %v, want ErrInvalidConsistencyProof", err)
+	}
+	corruptAlways.Store(false)
+	if err := tf.VerifyConsistency(ctx, 300, root300, totalLeaves, base.root); err != nil {
+		t.Fatalf("VerifyConsistency after healing corrupt tile failed (stale poisoned tile remained cached): %v", err)
+	}
+
+	// 3. Root mismatch at equal size must return ErrInvalidConsistencyProof.
+	badRoot := base.root
+	badRoot[0] ^= 0x01
+	if err := tf.VerifyConsistency(ctx, totalLeaves, badRoot, totalLeaves, base.root); !errors.Is(err, ErrInvalidConsistencyProof) {
+		t.Fatalf("VerifyConsistency(equal size mismatch) err = %v, want ErrInvalidConsistencyProof", err)
+	}
+	if err := tf.VerifyConsistency(ctx, 0, badRoot, totalLeaves, base.root); err != nil {
+		t.Fatalf("VerifyConsistency(smaller=0) err = %v, want nil", err)
+	}
+
+	// 4. Malformed non-32B-aligned tile bytes must NEVER be cached in upperTiles (R2-P1-4).
+	tf.upperTileMu.Lock()
+	tf.upperTiles = nil
+	tf.upperTileMu.Unlock()
+	var serveTruncated atomic.Bool
+	serveTruncated.Store(true)
+	truncReader := &mockTiledReader{
+		readTileFn: func(ctx context.Context, l, i uint64, p uint8) ([]byte, error) {
+			if serveTruncated.Load() && l == 1 {
+				return []byte("short-corrupt"), nil
+			}
+			return base.ReadTile(ctx, l, i, p)
+		},
+	}
+	tfTrunc := NewTiledFetcherWithReader(truncReader, nil, "test-log")
+	tfTrunc.SetTreeState(totalLeaves, base.root)
+	if _, err := tfTrunc.CompactRangeAt(ctx, 300, totalLeaves, base.root); err == nil {
+		t.Fatal("expected CompactRangeAt error on truncated upper tile")
+	}
+	serveTruncated.Store(false)
+	if _, err := tfTrunc.CompactRangeAt(ctx, 300, totalLeaves, base.root); err != nil {
+		t.Fatalf("CompactRangeAt retry after healing truncated upper tile failed: %v", err)
+	}
+}

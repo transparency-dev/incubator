@@ -42,6 +42,15 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+// ErrInvalidConsistencyProof indicates that a fetched consistency proof failed cryptographic verification
+// against the supplied smaller and larger roots (distinct from transient tile fetch errors).
+var ErrInvalidConsistencyProof = errors.New("invalid consistency proof")
+
+// ErrBundleAuthFailed indicates that a fetched entry bundle or level-0 tree tile failed
+// cryptographic hash/inclusion or structural verification against the checkpoint root
+// (distinct from transient tile fetch or context cancellation errors).
+var ErrBundleAuthFailed = errors.New("entry bundle failed cryptographic authentication")
+
 // LeafAdapter adapts any leaf-by-leaf fetcher to the TileFetcher interface.
 type LeafAdapter struct {
 	CheckpointFn func(ctx context.Context) (*Checkpoint, error)
@@ -611,7 +620,9 @@ func (f *TiledFetcher) readCachedTile(ctx context.Context, treeSize uint64, tree
 
 	f.upperTileMu.Lock()
 	delete(f.upperInFlight, key)
-	if err == nil && (p == 0 || (f.upperTileSize == treeSize && f.upperTileHash == treeHash)) && f.upperTiles != nil {
+	validTileLen := (p == 0 && len(data) == int(layout.TileWidth)*sha256.Size) ||
+		(p != 0 && len(data) >= int(p)*sha256.Size && len(data)%sha256.Size == 0)
+	if err == nil && validTileLen && (p == 0 || (f.upperTileSize == treeSize && f.upperTileHash == treeHash)) && f.upperTiles != nil {
 		if len(f.upperTiles) >= 4096 {
 			// Evict level-0 tiles first so sequential consistency proofs do not flush hot upper tiles.
 			for k := range f.upperTiles {
@@ -654,7 +665,7 @@ func (f *TiledFetcher) verifyTileAgainstTreeRoot(ctx context.Context, bIdx, bund
 		lastOffset = int(lastLeafIdx - bundleStartIdx)
 	}
 	if (lastOffset+1)*32 > len(tileData) {
-		return fmt.Errorf("tile data length %d too short for leaf offset %d", len(tileData), lastOffset)
+		return fmt.Errorf("%w: tile data length %d too short for leaf offset %d", ErrBundleAuthFailed, len(tileData), lastOffset)
 	}
 	leafHash := tileData[lastOffset*32 : (lastOffset+1)*32]
 
@@ -679,11 +690,12 @@ func (f *TiledFetcher) verifyTileAgainstTreeRoot(ctx context.Context, bIdx, bund
 
 	incProof, err := pb.InclusionProof(ctx, lastLeafIdx)
 	if err != nil {
+		f.evictCachedTiles(touched)
 		return fmt.Errorf("failed to build inclusion proof for leaf %d (bundle %d): %w", lastLeafIdx, bIdx, err)
 	}
 	if err := proof.VerifyInclusion(rfc6962.DefaultHasher, lastLeafIdx, treeSize, leafHash, incProof, treeHash[:]); err != nil {
 		f.evictCachedTiles(touched)
-		return fmt.Errorf("level-0 tile %d failed inclusion verification against checkpoint root %x: %w", bIdx, treeHash, err)
+		return fmt.Errorf("%w: level-0 tile %d failed inclusion verification against checkpoint root %x: %w", ErrBundleAuthFailed, bIdx, treeHash, err)
 	}
 	return nil
 }
@@ -699,6 +711,43 @@ func (f *TiledFetcher) ConsistencyProof(ctx context.Context, smaller, larger uin
 		cacheHash = treeHash
 	}
 	return f.consistencyProof(ctx, smaller, larger, cacheHash, nil)
+}
+
+// VerifyConsistency builds and verifies an RFC 6962 consistency proof from (smaller, smallerHash)
+// to (larger, largerHash). If verification fails using cached upper tiles, touched tiles are evicted
+// and verification is retried once against fresh upstream tiles before returning an error wrapping
+// ErrInvalidConsistencyProof.
+func (f *TiledFetcher) VerifyConsistency(ctx context.Context, smaller uint64, smallerHash [sha256.Size]byte, larger uint64, largerHash [sha256.Size]byte) error {
+	if smaller > larger {
+		return fmt.Errorf("smaller tree size (%d) exceeds larger tree size (%d)", smaller, larger)
+	}
+	if smaller == 0 {
+		return nil
+	}
+	if smaller == larger {
+		if smallerHash != largerHash {
+			return fmt.Errorf("%w: root mismatch at size %d: %x != %x", ErrInvalidConsistencyProof, smaller, smallerHash, largerHash)
+		}
+		return nil
+	}
+	for attempt := range 2 {
+		var touched []upperTileKey
+		consProof, err := f.consistencyProof(ctx, smaller, larger, largerHash, &touched)
+		if err != nil {
+			f.evictCachedTiles(touched)
+			return err
+		}
+		vErr := proof.VerifyConsistency(rfc6962.DefaultHasher, smaller, larger, consProof, smallerHash[:], largerHash[:])
+		if vErr == nil {
+			return nil
+		}
+		f.evictCachedTiles(touched)
+		if attempt == 0 && len(touched) > 0 {
+			continue
+		}
+		return fmt.Errorf("%w (%d -> %d): %v", ErrInvalidConsistencyProof, smaller, larger, vErr)
+	}
+	return nil
 }
 
 func (f *TiledFetcher) consistencyProof(ctx context.Context, smaller, larger uint64, treeHash [sha256.Size]byte, touched *[]upperTileKey) ([][]byte, error) {
@@ -754,6 +803,7 @@ func (f *TiledFetcher) CompactRangeAt(ctx context.Context, size, treeSize uint64
 		touched = append(touched, upperTileKey{level: tileLevel, index: tileIdx, p: p})
 		tileData, err := f.readCachedTile(ctx, treeSize, treeHash, tileLevel, tileIdx, p)
 		if err != nil {
+			f.evictCachedTiles(touched)
 			return nil, fmt.Errorf("failed to read tile (%d, %d, p=%d) for compact range node (%d, %d): %w", tileLevel, tileIdx, p, id.Level, id.Index, err)
 		}
 		needBytes := int(startOff+span) * sha256.Size
@@ -792,6 +842,7 @@ func (f *TiledFetcher) CompactRangeAt(ctx context.Context, size, treeSize uint64
 	}
 	consProof, err := f.consistencyProof(ctx, size, treeSize, treeHash, &touched)
 	if err != nil {
+		f.evictCachedTiles(touched)
 		return nil, fmt.Errorf("failed to fetch consistency proof (%d -> %d) for compact range seed: %w", size, treeSize, err)
 	}
 	if err := proof.VerifyConsistency(rfc6962.DefaultHasher, size, treeSize, consProof, crRoot, treeHash[:]); err != nil {
@@ -1037,7 +1088,7 @@ func parseAndVerifyStaticCTBundle(dataTile, treeTile []byte, bIdx uint64, p uint
 			return nil, fmt.Errorf("failed to parse static-ct leaf %d in bundle %d: %w", idx, bIdx, err)
 		}
 		if len(treeTile) < (idx+1)*32 {
-			return nil, fmt.Errorf("static-ct tree tile length %d mismatch: too short for leaf %d in bundle %d", len(treeTile), idx, bIdx)
+			return nil, fmt.Errorf("%w: static-ct tree tile length %d mismatch: too short for leaf %d in bundle %d", ErrBundleAuthFailed, len(treeTile), idx, bIdx)
 		}
 		rawLeaf := rest[:len(rest)-len(remaining)]
 		var hh [sha256.Size]byte
@@ -1047,7 +1098,7 @@ func parseAndVerifyStaticCTBundle(dataTile, treeTile []byte, bIdx uint64, p uint
 		h.Sum(hh[:0])
 		expected := treeTile[idx*32 : (idx+1)*32]
 		if !bytes.Equal(hh[:], expected) {
-			return nil, fmt.Errorf("leaf %d in bundle %d hash mismatch against tree tile", idx, bIdx)
+			return nil, fmt.Errorf("%w: leaf %d in bundle %d hash mismatch against tree tile", ErrBundleAuthFailed, idx, bIdx)
 		}
 		leaves = append(leaves, rawLeaf)
 		leafHashes = append(leafHashes, hh)
@@ -1056,7 +1107,7 @@ func parseAndVerifyStaticCTBundle(dataTile, treeTile []byte, bIdx uint64, p uint
 	}
 	expectedTileLen := len(leaves) * 32
 	if len(treeTile) != expectedTileLen {
-		return nil, fmt.Errorf("static-ct tree tile length %d mismatch with leaf count %d in bundle %d (expected %d bytes)", len(treeTile), len(leaves), bIdx, expectedTileLen)
+		return nil, fmt.Errorf("%w: static-ct tree tile length %d mismatch with leaf count %d in bundle %d (expected %d bytes)", ErrBundleAuthFailed, len(treeTile), len(leaves), bIdx, expectedTileLen)
 	}
 	return &LeafBundle{
 		BundleIdx:    bIdx,
@@ -1071,7 +1122,7 @@ var rfc6962LeafPrefix = [1]byte{0x00}
 func verifyBundleWithTile(bundle *api.EntryBundle, tileData []byte, startLeafIdx uint64) error {
 	expectedTileLen := len(bundle.Entries) * 32
 	if len(tileData) != expectedTileLen {
-		return fmt.Errorf("tile data length %d mismatch with entry count %d (expected %d bytes)", len(tileData), len(bundle.Entries), expectedTileLen)
+		return fmt.Errorf("%w: tile data length %d mismatch with entry count %d (expected %d bytes)", ErrBundleAuthFailed, len(tileData), len(bundle.Entries), expectedTileLen)
 	}
 	// Performance: instantiate a single SHA-256 hasher per bundle and reuse across leaves via Reset()
 	// to avoid allocating a new hash.Hash and digest object per leaf (drops 256 allocs to 1 per bundle).
@@ -1084,7 +1135,7 @@ func verifyBundleWithTile(bundle *api.EntryBundle, tileData []byte, startLeafIdx
 		h.Sum(leafHash[:0])
 		expectedHash := tileData[j*32 : (j+1)*32]
 		if !bytes.Equal(leafHash[:], expectedHash) {
-			return fmt.Errorf("leaf %d hash mismatch: got %x, want %x", startLeafIdx+uint64(j), leafHash[:], expectedHash)
+			return fmt.Errorf("%w: leaf %d hash mismatch: got %x, want %x", ErrBundleAuthFailed, startLeafIdx+uint64(j), leafHash[:], expectedHash)
 		}
 	}
 	return nil
