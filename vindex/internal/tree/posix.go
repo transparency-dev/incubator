@@ -21,8 +21,10 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -123,9 +125,12 @@ func BuildWitnessGroup(urls, pubKeys []string) (tessera.WitnessGroup, error) {
 
 // POSIXOutputLog wraps a Tessera POSIX-backed tile log for appending and serving output log commitments.
 type POSIXOutputLog struct {
+	storageDir   string
 	appender     *tessera.Appender
 	awaiter      *tessera.PublicationAwaiter
 	logReader    tessera.LogReader
+	publishCP    func(context.Context, uint64, []byte) ([]byte, error)
+	opMu         sync.RWMutex
 	hasWitnesses bool
 	shutdown     func(context.Context) error
 	cancel       context.CancelFunc
@@ -204,9 +209,11 @@ func NewPOSIXOutputLog(ctx context.Context, storageDir string, signer note.Signe
 	}, 5*time.Millisecond)
 
 	return &POSIXOutputLog{
+		storageDir:   storageDir,
 		appender:     appender,
 		awaiter:      awaiter,
 		logReader:    logReader,
+		publishCP:    appendOpts.CheckpointPublisher(logReader, http.DefaultClient),
 		hasWitnesses: cfg.witnessGroup != nil,
 		shutdown:     shutdown,
 		cancel:       cancel,
@@ -245,6 +252,9 @@ func (l *POSIXOutputLog) AwaitQuiescent(ctx context.Context) error {
 // waiting on witnesses before or after background checkpoint publication), Append awaits that tip index
 // instead of appending a duplicate entry.
 func (l *POSIXOutputLog) Append(ctx context.Context, leafData []byte) (leafIdx uint64, cp []byte, err error) {
+	l.opMu.RLock()
+	defer l.opMu.RUnlock()
+
 	if intSize, sErr := l.logReader.IntegratedSize(ctx); sErr == nil && intSize > 0 {
 		tipIdx := intSize - 1
 		if existing, gErr := l.readLeafAtTreeSize(ctx, tipIdx, intSize); gErr == nil && bytes.Equal(existing, leafData) {
@@ -309,6 +319,98 @@ func (l *POSIXOutputLog) Checkpoint(ctx context.Context) ([]byte, error) {
 		return nil, fmt.Errorf("failed to read checkpoint: %w", err)
 	}
 	return rawCP, nil
+}
+
+// RepublishCheckpoint re-signs and witnesses the current Output Log tree state (size, root)
+// under the active signer and witness policy, atomically replacing the on-disk checkpoint file.
+// This allows an existing Output Log to adopt or rotate witness policies on startup without
+// appending a new leaf or waiting for Tessera's periodic republish interval.
+func (l *POSIXOutputLog) RepublishCheckpoint(ctx context.Context, size uint64, root []byte) ([]byte, error) {
+	if len(root) != sha256.Size {
+		return nil, fmt.Errorf("invalid checkpoint root hash length %d, want %d", len(root), sha256.Size)
+	}
+	emptyRoot := wire.EmptyRoot()
+	if size == 0 && !bytes.Equal(root, emptyRoot[:]) {
+		return nil, fmt.Errorf("checkpoint size 0 must have empty root %x, got %x", emptyRoot, root)
+	}
+	if l.publishCP == nil {
+		return nil, errors.New("checkpoint publisher is not initialized")
+	}
+
+	l.opMu.Lock()
+	defer l.opMu.Unlock()
+
+	if err := l.AwaitQuiescent(ctx); err != nil {
+		return nil, fmt.Errorf("failed waiting for output log quiescence before republish: %w", err)
+	}
+	intSize, err := l.logReader.IntegratedSize(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read integrated size before republish: %w", err)
+	}
+	if intSize != size {
+		return nil, fmt.Errorf("output log integrated size %d does not match requested republish size %d", intSize, size)
+	}
+
+	waitStart := time.Now()
+	rawCP, err := l.publishCP(ctx, size, root)
+	if l.hasWitnesses {
+		metrics.WitnessWaitSeconds.Observe(time.Since(waitStart).Seconds())
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to sign and witness checkpoint: %w", err)
+	}
+
+	dst := filepath.Join(l.storageDir, layout.CheckpointPath)
+	if err := writeFileAtomic(dst, rawCP, 0o644); err != nil {
+		return nil, fmt.Errorf("failed to persist republished checkpoint: %w", err)
+	}
+	return rawCP, nil
+}
+
+func writeFileAtomic(dst string, data []byte, perm os.FileMode) (retErr error) {
+	dir := filepath.Dir(dst)
+	tmp, err := os.CreateTemp(dir, ".checkpoint.tmp.*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		return err
+	}
+	renamed = true
+
+	dirFD, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := dirFD.Sync()
+	closeErr := dirFD.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 func (l *POSIXOutputLog) readLeafAtTreeSize(ctx context.Context, idx, size uint64) ([]byte, error) {

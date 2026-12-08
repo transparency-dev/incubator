@@ -66,6 +66,10 @@ type outputLogReader interface {
 	Checkpoint(ctx context.Context) ([]byte, error)
 }
 
+type checkpointRepublisher interface {
+	RepublishCheckpoint(ctx context.Context, size uint64, root []byte) ([]byte, error)
+}
+
 type consistencyProver interface {
 	ConsistencyProof(ctx context.Context, smaller, larger uint64) ([][]byte, error)
 }
@@ -361,6 +365,67 @@ func (c *Coordinator) recoverGenesisMPT(ctx context.Context, treeSize uint64, tr
 	return kvSize, nil
 }
 
+func (c *Coordinator) readRecoverableOutputCheckpoint(ctx context.Context) ([]byte, *log.Checkpoint, bool, error) {
+	if quiescer, ok := c.outputLog.(interface{ AwaitQuiescent(context.Context) error }); ok {
+		if err := quiescer.AwaitQuiescent(ctx); err != nil {
+			return nil, nil, false, err
+		}
+	}
+	rawOutCP, err := c.outputLog.Checkpoint(ctx)
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("failed to fetch output log checkpoint: %w", err)
+	}
+	if len(rawOutCP) == 0 {
+		return nil, nil, false, nil
+	}
+	outCP, verifyErr := c.pub.VerifyCheckpoint(rawOutCP)
+	needsRewitness := false
+	if verifyErr != nil {
+		if !errors.Is(verifyErr, wire.ErrWitnessQuorumNotMet) {
+			return nil, nil, false, verifyErr
+		}
+		if _, ok := c.outputLog.(checkpointRepublisher); !ok {
+			return nil, nil, false, verifyErr
+		}
+		logCP, logErr := c.pub.VerifyCheckpointLogOnly(rawOutCP)
+		if logErr != nil {
+			return nil, nil, false, verifyErr
+		}
+		outCP = logCP
+		needsRewitness = true
+	}
+	emptyRoot := wire.EmptyRoot()
+	if outCP.Size == 0 && !bytes.Equal(outCP.Hash, emptyRoot[:]) {
+		return nil, nil, false, fmt.Errorf("%w: output log checkpoint size 0 has non-empty root %x", errInvariantViolation, outCP.Hash)
+	}
+	if outCP.Size > 0 {
+		c.knownOutServed.Store(true)
+	}
+	return rawOutCP, outCP, needsRewitness, nil
+}
+
+func (c *Coordinator) republishAndVerifyCheckpoint(ctx context.Context, expectedCP *log.Checkpoint) ([]byte, error) {
+	repub, ok := c.outputLog.(checkpointRepublisher)
+	if !ok {
+		return nil, errors.New("output log does not support checkpoint republishing")
+	}
+	klog.Infof("Output Log checkpoint (size=%d) passed primary log signature and local state verification but does not satisfy configured witness policy; re-witnessing existing checkpoint...", expectedCP.Size)
+	newRawCP, err := repub.RepublishCheckpoint(ctx, expectedCP.Size, expectedCP.Hash)
+	if err != nil {
+		return nil, fmt.Errorf("failed to re-witness output log checkpoint at size %d: %w", expectedCP.Size, err)
+	}
+	verifiedCP, err := c.pub.VerifyCheckpoint(newRawCP)
+	if err != nil {
+		return nil, fmt.Errorf("re-witnessed output log checkpoint failed policy verification: %w", err)
+	}
+	if verifiedCP.Size != expectedCP.Size || !bytes.Equal(verifiedCP.Hash, expectedCP.Hash) {
+		return nil, fmt.Errorf("%w: re-witnessed output log checkpoint (%d, %x) != expected (%d, %x)",
+			errInvariantViolation, verifiedCP.Size, verifiedCP.Hash, expectedCP.Size, expectedCP.Hash)
+	}
+	klog.Infof("Re-witnessed Output Log checkpoint at size %d under configured witness policy", expectedCP.Size)
+	return newRawCP, nil
+}
+
 // Recover restores the MPT and ServingState after startup or an unclean shutdown.
 func (c *Coordinator) Recover(ctx context.Context) error {
 	if fErr := c.FatalError(); fErr != nil {
@@ -372,14 +437,14 @@ func (c *Coordinator) Recover(ctx context.Context) error {
 		return fErr
 	}
 
-	rawOutCP, outCP, err := c.readVerifiedOutputCheckpoint(ctx)
+	rawOutCP, outCP, needsRewitness, err := c.readRecoverableOutputCheckpoint(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to read verified output log checkpoint: %w", err)
 	}
-	return c.recoverLocked(ctx, rawOutCP, outCP)
+	return c.recoverLocked(ctx, rawOutCP, outCP, needsRewitness)
 }
 
-func (c *Coordinator) recoverLocked(ctx context.Context, rawOutCP []byte, outCP *log.Checkpoint) error {
+func (c *Coordinator) recoverLocked(ctx context.Context, rawOutCP []byte, outCP *log.Checkpoint, needsRewitness bool) error {
 	if outCP == nil || outCP.Size == 0 {
 		if state := c.pub.GetServingState(); state != nil {
 			return fmt.Errorf("%w: output log wiped (size 0) while serving index %d", errInvariantViolation, state.OutputLogIndex)
@@ -387,8 +452,15 @@ func (c *Coordinator) recoverLocked(ctx context.Context, rawOutCP []byte, outCP 
 		if err := c.verifyPersistedFrom(); err != nil {
 			return err
 		}
-		_, err := c.recoverGenesisMPT(ctx, 0, [sha256.Size]byte{})
-		return err
+		if _, err := c.recoverGenesisMPT(ctx, 0, [sha256.Size]byte{}); err != nil {
+			return err
+		}
+		if outCP != nil && needsRewitness {
+			if _, err := c.republishAndVerifyCheckpoint(ctx, outCP); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 
 	kvSize, err := c.db.GetUint64(kvstore.KeyMetaKVSize)
@@ -454,6 +526,13 @@ func (c *Coordinator) recoverLocked(ctx context.Context, rawOutCP []byte, outCP 
 		if c.mptMgr.Root() != tipLeaf.MPTRoot {
 			return fmt.Errorf("%w: MPT root mismatch at size %d: MPT %x, want tip %x", errRootMismatch, targetInputSize, c.mptMgr.Root(), tipLeaf.MPTRoot)
 		}
+		if needsRewitness {
+			newRawCP, err := c.republishAndVerifyCheckpoint(ctx, outCP)
+			if err != nil {
+				return err
+			}
+			rawOutCP = newRawCP
+		}
 		promoteServing()
 		return nil
 	}
@@ -463,7 +542,19 @@ func (c *Coordinator) recoverLocked(ctx context.Context, rawOutCP []byte, outCP 
 		tipHash = [sha256.Size]byte(tipLeaf.InCP.Hash)
 	}
 	minStart := max(c.pub.From(), tipLeaf.From)
-	return c.replayMPTToSize(ctx, mptPersistedSize, targetInputSize, targetInputSize, tipHash, minStart, &tipLeaf.MPTRoot, promoteServing)
+	if !needsRewitness {
+		return c.replayMPTToSize(ctx, mptPersistedSize, targetInputSize, targetInputSize, tipHash, minStart, &tipLeaf.MPTRoot, promoteServing)
+	}
+	if err := c.replayMPTToSize(ctx, mptPersistedSize, targetInputSize, targetInputSize, tipHash, minStart, &tipLeaf.MPTRoot, nil); err != nil {
+		return err
+	}
+	newRawCP, err := c.republishAndVerifyCheckpoint(ctx, outCP)
+	if err != nil {
+		return err
+	}
+	rawOutCP = newRawCP
+	promoteServing()
+	return nil
 }
 
 func (c *Coordinator) resolveReplayTreeState(ctx context.Context, minSize uint64) (uint64, [sha256.Size]byte) {
@@ -670,7 +761,7 @@ func (c *Coordinator) SyncOnce(ctx context.Context) error {
 		}
 	}
 	if state == nil || outCP.Size != state.OutputLogIndex+1 {
-		if err := c.recoverLocked(ctx, rawOutCP, outCP); err != nil {
+		if err := c.recoverLocked(ctx, rawOutCP, outCP, false); err != nil {
 			return err
 		}
 		state = c.pub.GetServingState()

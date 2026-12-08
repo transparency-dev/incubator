@@ -15,10 +15,13 @@
 package vindex_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +30,8 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -37,6 +42,7 @@ import (
 	"github.com/transparency-dev/incubator/vindex/client"
 	"github.com/transparency-dev/incubator/vindex/internal/wasmhost/wasmhosttest"
 	"github.com/transparency-dev/incubator/vindex/internal/wasmhost/wasmtest"
+	"github.com/transparency-dev/incubator/vindex/internal/wire"
 	"github.com/transparency-dev/tessera"
 	"github.com/transparency-dev/tessera/storage/posix"
 	"golang.org/x/mod/sumdb/note"
@@ -897,5 +903,280 @@ func TestEngine_EmptyTileCacheDirAndTuningOptions(t *testing.T) {
 	res, err := cli.LookupKey(ctx, "nocache-key")
 	if err != nil || len(res.Keys) != 1 {
 		t.Fatalf("LookupKey(nocache-key) = %+v, err=%v", res, err)
+	}
+}
+
+func startE2EMockWitness(t *testing.T, name string, reject *atomic.Bool, calls *atomic.Int64) (*httptest.Server, string) {
+	t.Helper()
+	skey, rawVKey, err := note.GenerateKey(rand.Reader, name)
+	if err != nil {
+		t.Fatalf("GenerateKey(%s) failed: %v", name, err)
+	}
+	signer, err := fnote.NewSignerForCosignatureV1(skey)
+	if err != nil {
+		t.Fatalf("NewSignerForCosignatureV1(%s) failed: %v", name, err)
+	}
+	cosigVKey, err := fnote.VKeyToCosignatureV1(rawVKey)
+	if err != nil {
+		t.Fatalf("VKeyToCosignatureV1(%s) failed: %v", name, err)
+	}
+
+	var seenSize atomic.Uint64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls != nil {
+			calls.Add(1)
+		}
+		if reject != nil && reject.Load() {
+			http.Error(w, "witness unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		reqBody, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		headerBlock, cpNote, ok := bytes.Cut(reqBody, []byte("\n\n"))
+		if !ok {
+			http.Error(w, "missing blank line", http.StatusBadRequest)
+			return
+		}
+		firstLine, _, _ := bytes.Cut(headerBlock, []byte("\n"))
+		oldStr, ok := strings.CutPrefix(string(firstLine), "old ")
+		if !ok {
+			http.Error(w, "missing old size line", http.StatusBadRequest)
+			return
+		}
+		oldSize, err := strconv.ParseUint(strings.TrimSpace(oldStr), 10, 64)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if cur := seenSize.Load(); oldSize != cur {
+			w.Header().Set("Content-Type", "text/x.tlog.size")
+			w.WriteHeader(http.StatusConflict)
+			_, _ = fmt.Fprintf(w, "%d\n", cur)
+			return
+		}
+		cpBody, _, ok := bytes.Cut(cpNote, []byte("\n\n"))
+		if !ok {
+			http.Error(w, "malformed note", http.StatusBadRequest)
+			return
+		}
+		parsedCP, err := wire.ParseCheckpointHeader(cpBody)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		signed, err := note.Sign(&note.Note{Text: string(cpBody) + "\n"}, signer)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		seenSize.Store(parsedCP.Size)
+		_, sigBlock, _ := bytes.Cut(signed, []byte("\n\n"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(sigBlock)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, cosigVKey
+}
+
+func TestEngine_StartupRewitness_Phase1ToPhase2AndWitnessRotation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	inSKey, inVKey, err := note.GenerateKey(rand.Reader, "test.rewit.in")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inSigner, _ := note.NewSigner(inSKey)
+	inVerifier, _ := note.NewVerifier(inVKey)
+	inPolicy, err := client.SingleKeyPolicy("test.rewit.in", inVerifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	outSKey, outVKey, err := note.GenerateKey(rand.Reader, "test.rewit.out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outSigner, _ := note.NewSigner(outSKey)
+
+	rootDir := t.TempDir()
+	inLogDir := filepath.Join(rootDir, "inlog")
+	newPOSIXInputLog(t, ctx, inLogDir, inSigner)([]byte("apple one"), []byte("banana two"), []byte("apple three"))
+
+	storage := vindex.StorageConfig{
+		DBPath:       filepath.Join(rootDir, "db"),
+		MPTDir:       testMPTDir(rootDir, "mpt"),
+		TileCacheDir: filepath.Join(rootDir, "cache"),
+		OutputLogDir: filepath.Join(rootDir, "outlog"),
+	}
+	baseOpts := []vindex.Option{
+		vindex.WithInputLog("file://"+inLogDir, inPolicy, wasmhosttest.Host()),
+		vindex.WithServing(vindex.ServeOptions{ServeOutputTiles: true}),
+		vindex.WithTuning(vindex.TuningOptions{
+			ChunkSize:    64,
+			PollInterval: 50 * time.Millisecond,
+		}),
+	}
+
+	// Step 1 (Phase 1, unwitnessed): index initial entries and shut down. Input log stays frozen afterward.
+	eng1, err := vindex.New(storage, outSigner, baseOpts...)
+	if err != nil {
+		t.Fatalf("vindex.New(phase1) failed: %v", err)
+	}
+	if err := eng1.SyncOnce(ctx); err != nil {
+		t.Fatalf("eng1.SyncOnce failed: %v", err)
+	}
+	if err := eng1.Close(); err != nil {
+		t.Fatalf("eng1.Close failed: %v", err)
+	}
+
+	var rejectW1 atomic.Bool
+	var callsW1, callsW2 atomic.Int64
+	w1Srv, w1VKey := startE2EMockWitness(t, "witness1.example", &rejectW1, &callsW1)
+	w2Srv, w2VKey := startE2EMockWitness(t, "witness2.example", nil, &callsW2)
+
+	policyV1Bytes := fmt.Appendf(nil, "log %s\nwitness w1 %s %s\nquorum w1\n", outVKey, w1VKey, w1Srv.URL)
+	policyV2Bytes := fmt.Appendf(nil, "log %s\nwitness w1 %s %s\nwitness w2 %s %s\ngroup both 2 w1 w2\nquorum both\n",
+		outVKey, w1VKey, w1Srv.URL, w2VKey, w2Srv.URL)
+
+	// Step 2 (Phase 2a, witness down): startup MUST fail closed and /keys MUST remain 503.
+	rejectW1.Store(true)
+	engFail, err := vindex.New(storage, outSigner, append(slices.Clone(baseOpts), vindex.WithOutputWitnessPolicy(policyV1Bytes))...)
+	if err != nil {
+		t.Fatalf("vindex.New(phase2-down) failed: %v", err)
+	}
+	tsFail := httptest.NewServer(engFail.Handler())
+	if err := engFail.Start(ctx); err == nil {
+		tsFail.Close()
+		_ = engFail.Close()
+		t.Fatal("expected Start to fail closed while newly configured witness is unavailable")
+	}
+	resp, err := tsFail.Client().Get(tsFail.URL + "/keys?key=apple")
+	if err != nil {
+		tsFail.Close()
+		_ = engFail.Close()
+		t.Fatalf("GET /keys during failed startup: %v", err)
+	}
+	_ = resp.Body.Close()
+	tsFail.Close()
+	_ = engFail.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("GET /keys status after failed re-witnessing = %d, want 503", resp.StatusCode)
+	}
+
+	// Step 3 (Phase 2a, witness up on frozen shard): startup auto-re-witnesses existing checkpoint and serves.
+	rejectW1.Store(false)
+	eng2, err := vindex.New(storage, outSigner, append(slices.Clone(baseOpts), vindex.WithOutputWitnessPolicy(policyV1Bytes))...)
+	if err != nil {
+		t.Fatalf("vindex.New(phase2-up) failed: %v", err)
+	}
+	if err := eng2.Start(ctx); err != nil {
+		_ = eng2.Close()
+		t.Fatalf("eng2.Start(phase2-up) failed: %v", err)
+	}
+	ts2 := httptest.NewServer(eng2.Handler())
+	clientPolV1, err := client.ParsePolicy(policyV1Bytes)
+	if err != nil {
+		t.Fatalf("client.ParsePolicy(V1) failed: %v", err)
+	}
+	cliV1, err := client.New(ts2.URL, client.Config{
+		ExpectedOutputLogOrigin: "test.rewit.out",
+		OutputLogPolicy:         clientPolV1,
+		ExpectedInputLogOrigin:  "test.rewit.in",
+	}, client.WithHTTPClient(ts2.Client()))
+	if err != nil {
+		t.Fatalf("client.New(V1) failed: %v", err)
+	}
+	if res, err := cliV1.LookupKey(ctx, "apple"); err != nil || len(res.Keys) != 1 {
+		t.Fatalf("LookupKey(apple) under policy V1 = %+v, err=%v", res, err)
+	}
+	ts2.Close()
+	if err := eng2.Close(); err != nil {
+		t.Fatalf("eng2.Close failed: %v", err)
+	}
+
+	// Step 4 (Warm restart with same policy V1): zero additional witness calls on startup.
+	callsBeforeWarm := callsW1.Load()
+	engWarm, err := vindex.New(storage, outSigner, append(slices.Clone(baseOpts), vindex.WithOutputWitnessPolicy(policyV1Bytes))...)
+	if err != nil {
+		t.Fatalf("vindex.New(warm) failed: %v", err)
+	}
+	if err := engWarm.SyncOnce(ctx); err != nil {
+		_ = engWarm.Close()
+		t.Fatalf("engWarm.SyncOnce failed: %v", err)
+	}
+	if err := engWarm.Close(); err != nil {
+		t.Fatalf("engWarm.Close failed: %v", err)
+	}
+	if callsW1.Load() != callsBeforeWarm {
+		t.Fatalf("warm restart called witness W1 %d extra times, want 0", callsW1.Load()-callsBeforeWarm)
+	}
+
+	// Step 5 (Witness policy rotation V1 -> V2 requiring 2-of-2 W1+W2 on frozen shard).
+	eng3, err := vindex.New(storage, outSigner, append(slices.Clone(baseOpts), vindex.WithOutputWitnessPolicy(policyV2Bytes))...)
+	if err != nil {
+		t.Fatalf("vindex.New(policyV2) failed: %v", err)
+	}
+	if err := eng3.Start(ctx); err != nil {
+		_ = eng3.Close()
+		t.Fatalf("eng3.Start(policyV2) failed: %v", err)
+	}
+	ts3 := httptest.NewServer(eng3.Handler())
+	clientPolV2, err := client.ParsePolicy(policyV2Bytes)
+	if err != nil {
+		t.Fatalf("client.ParsePolicy(V2) failed: %v", err)
+	}
+	cliV2, err := client.New(ts3.URL, client.Config{
+		ExpectedOutputLogOrigin: "test.rewit.out",
+		OutputLogPolicy:         clientPolV2,
+		ExpectedInputLogOrigin:  "test.rewit.in",
+	}, client.WithHTTPClient(ts3.Client()))
+	if err != nil {
+		t.Fatalf("client.New(V2) failed: %v", err)
+	}
+	if res, err := cliV2.LookupKey(ctx, "apple"); err != nil || len(res.Keys) != 1 {
+		t.Fatalf("LookupKey(apple) under policy V2 = %+v, err=%v", res, err)
+	}
+	ts3.Close()
+	if err := eng3.Close(); err != nil {
+		t.Fatalf("eng3.Close failed: %v", err)
+	}
+
+	// Step 6 (Tampered primary signature on disk): MUST fail hard without contacting witnesses.
+	cpPath := filepath.Join(storage.OutputLogDir, "checkpoint")
+	rawCP, err := os.ReadFile(cpPath)
+	if err != nil {
+		t.Fatalf("ReadFile(checkpoint) failed: %v", err)
+	}
+	tampered := bytes.Replace(rawCP, []byte("test.rewit.out\n1\n"), []byte("test.rewit.out\n1\n"), 1)
+	if idx := bytes.Index(tampered, []byte("— test.rewit.out ")); idx < 0 {
+		t.Fatalf("primary signature line not found in %q", string(tampered))
+	} else {
+		// Flip one byte in the base64 signature payload.
+		pos := idx + len("— test.rewit.out ") + 10
+		if tampered[pos] == 'A' {
+			tampered[pos] = 'B'
+		} else {
+			tampered[pos] = 'A'
+		}
+	}
+	if err := os.WriteFile(cpPath, tampered, 0o644); err != nil {
+		t.Fatalf("WriteFile(tampered checkpoint) failed: %v", err)
+	}
+	w1BeforeTamper, w2BeforeTamper := callsW1.Load(), callsW2.Load()
+	engTamper, err := vindex.New(storage, outSigner, append(slices.Clone(baseOpts), vindex.WithOutputWitnessPolicy(policyV2Bytes))...)
+	if err != nil {
+		t.Fatalf("vindex.New(tampered) failed: %v", err)
+	}
+	defer func() { _ = engTamper.Close() }()
+	if err := engTamper.SyncOnce(ctx); err == nil {
+		t.Fatal("expected SyncOnce to fail hard on corrupted primary log signature")
+	}
+	if callsW1.Load() != w1BeforeTamper || callsW2.Load() != w2BeforeTamper {
+		t.Fatalf("tampered checkpoint unexpectedly contacted witnesses: w1=%d->%d w2=%d->%d",
+			w1BeforeTamper, callsW1.Load(), w2BeforeTamper, callsW2.Load())
 	}
 }
