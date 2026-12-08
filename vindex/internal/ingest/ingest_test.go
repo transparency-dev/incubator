@@ -927,13 +927,17 @@ func TestParseAndVerifyStaticCTBundle_TruncatedTreeTileRejected(t *testing.T) {
 	mtl := parsedLeaf.MerkleTreeLeaf()
 	validLeafHash := sha256.Sum256(append([]byte{0x00}, mtl...))
 
-	// 1. Valid 32-byte treeTile succeeds
+	// 1. Valid 32-byte treeTile succeeds and emits the exact RFC 6962 MerkleTreeLeaf preimage
+	// (excluding unauthenticated Static-CT auxiliary data such as chain fingerprints).
 	lb, err := parseAndVerifyStaticCTBundle(dataTile, validLeafHash[:], 0, 0)
 	if err != nil {
 		t.Fatalf("expected valid static-ct bundle to succeed, got: %v", err)
 	}
 	if len(lb.Leaves) != 1 {
 		t.Fatalf("expected 1 leaf, got %d", len(lb.Leaves))
+	}
+	if !bytes.Equal(lb.Leaves[0], mtl) {
+		t.Fatalf("expected MerkleTreeLeaf preimage %x, got %x", mtl, lb.Leaves[0])
 	}
 
 	// 2. Empty treeTile must be rejected (was previously bypassing verification)
@@ -1335,13 +1339,15 @@ func TestFetchVerifiedEntryByIndex(t *testing.T) {
 		0x00, 0x00, // entry_type = 0 (x509_entry)
 		0x00, 0x00, 0x03, 0x30, 0x01, 0x00, // 3-byte dummy cert
 		0x00, 0x08, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, // leaf_index = 0 extension
-		0x00, 0x00, // 0 chain fingerprints
+		0x00, 0x20, // 1 unauthenticated 32-byte chain fingerprint
 	}
+	staticCTDataTile = append(staticCTDataTile, bytes.Repeat([]byte{0xcd}, 32)...)
 	parsedStaticCTLeaf, _, err := sunlight.ReadTileLeaf(staticCTDataTile)
 	if err != nil {
 		t.Fatalf("sunlight.ReadTileLeaf failed: %v", err)
 	}
-	staticCTLeafHash := rfc6962.DefaultHasher.HashLeaf(parsedStaticCTLeaf.MerkleTreeLeaf())
+	wantStaticCTMTL := parsedStaticCTLeaf.MerkleTreeLeaf()
+	staticCTLeafHash := rfc6962.DefaultHasher.HashLeaf(wantStaticCTMTL)
 	var staticCTRoot [32]byte
 	copy(staticCTRoot[:], staticCTLeafHash)
 
@@ -1409,8 +1415,11 @@ func TestFetchVerifiedEntryByIndex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchVerifiedEntryByIndex(static-ct, 0) failed: %v", err)
 	}
-	if !bytes.Equal(gotStaticCT, staticCTDataTile) {
-		t.Fatalf("FetchVerifiedEntryByIndex(static-ct, 0) = %x, want %x", gotStaticCT, staticCTDataTile)
+	if !bytes.Equal(gotStaticCT, wantStaticCTMTL) {
+		t.Fatalf("FetchVerifiedEntryByIndex(static-ct, 0) = %x, want MerkleTreeLeaf %x", gotStaticCT, wantStaticCTMTL)
+	}
+	if bytes.Equal(gotStaticCT, staticCTDataTile) {
+		t.Fatal("FetchVerifiedEntryByIndex(static-ct, 0) returned unauthenticated raw TileLeaf instead of MerkleTreeLeaf")
 	}
 
 	// Wrong treeRoot must fail Merkle inclusion verification

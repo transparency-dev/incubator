@@ -289,10 +289,9 @@ func extractEntryAndHashFromBundle(bundle []byte, offset int, sumDB bool, allowS
 				staticCTErr = err
 				break
 			}
-			rawLeaf := rest[:len(rest)-len(nextRest)]
 			if cur == offset {
-				cloned := bytes.Clone(rawLeaf)
-				return cloned, rfc6962.DefaultHasher.HashLeaf(leaf.MerkleTreeLeaf()), nil
+				mtl := leaf.MerkleTreeLeaf()
+				return mtl, rfc6962.DefaultHasher.HashLeaf(mtl), nil
 			}
 			rest = nextRest
 		}
