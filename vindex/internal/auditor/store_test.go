@@ -440,6 +440,309 @@ func TestBitPrefixMatchesAndPebbleBounds(t *testing.T) {
 	}
 }
 
+func validateTrieInvariants(t *testing.T, root *trieNode, leaves []*trieNode, wantTotalKeys uint32) {
+	t.Helper()
+	if root == nil {
+		t.Fatal("nil trie root")
+	}
+	if root.parent != nil {
+		t.Fatal("root.parent must be nil")
+	}
+	var walkedLeaves []*trieNode
+	var walk func(n *trieNode, expectedParent *trieNode)
+	walk = func(n *trieNode, expectedParent *trieNode) {
+		if n.parent != expectedParent {
+			t.Fatalf("node at depth %d has wrong parent pointer", n.prefix.depth)
+		}
+		if n.isLeaf {
+			if n.left != nil || n.right != nil {
+				t.Fatalf("leaf at depth %d has children", n.prefix.depth)
+			}
+			if !n.empty {
+				walkedLeaves = append(walkedLeaves, n)
+			}
+			return
+		}
+		if n.left == nil || n.right == nil {
+			t.Fatalf("internal node at depth %d missing child", n.prefix.depth)
+		}
+		walk(n.left, n)
+		walk(n.right, n)
+	}
+	walk(root, nil)
+
+	if len(walkedLeaves) != len(leaves) {
+		t.Fatalf("returned leaves count %d != non-empty tree leaves %d", len(leaves), len(walkedLeaves))
+	}
+	var sumKeys uint32
+	var prevUpper []byte
+	for i, lf := range leaves {
+		if lf != walkedLeaves[i] {
+			t.Fatalf("leaf %d ordering mismatch between returned slice and in-order trie walk", i)
+		}
+		if lf.empty || lf.count == 0 {
+			t.Fatalf("leaf %d returned empty/zero-count bucket", i)
+		}
+		sumKeys += lf.count
+		lower, upper := lf.prefix.pebbleBounds(prefixKeyByte)
+		if prevUpper != nil && bytes.Compare(prevUpper, lower) > 0 {
+			t.Fatalf("overlapping/out-of-order leaf %d bounds: prevUpper=%x > lower=%x", i, prevUpper, lower)
+		}
+		prevUpper = upper
+	}
+	if sumKeys != wantTotalKeys {
+		t.Fatalf("sum of bucket counts %d != wantTotalKeys %d", sumKeys, wantTotalKeys)
+	}
+}
+
+func TestAuditorStore_RebuildTopTreeParallelParity(t *testing.T) {
+	ctx := context.Background()
+
+	runCase := func(t *testing.T, keys []string, maxBucketKeys int, flushSST bool, checkAdaptiveComShards bool) {
+		t.Helper()
+
+		// Compute reference root via torchwood/mpt (emptyMPTHash for 0 keys).
+		wantRoot := emptyMPTHash
+		var refIdx *kvstore.KVIndexer
+		var refMPT *mpt.Manager
+		if len(keys) > 0 {
+			refDB, err := kvstore.Open(t.TempDir(), nil)
+			if err != nil {
+				t.Fatalf("refDB: %v", err)
+			}
+			defer func() { _ = refDB.Close() }()
+			refIdx = kvstore.NewKVIndexer(refDB)
+			refMPT, err = mpt.Open(diskMPTDir(t))
+			if err != nil {
+				t.Fatalf("refMPT: %v", err)
+			}
+			defer func() { _ = refMPT.Close() }()
+
+			ki := make(map[string][]uint64, len(keys))
+			for i, k := range keys {
+				ki[k] = []uint64{uint64(i)}
+			}
+			res, err := refIdx.IndexMappedBatch(ctx, &kvstore.MappedBatch{
+				StartLeafIdx: 0,
+				EndLeafIdx:   uint64(len(keys)),
+				KeyIndices:   ki,
+			}, nil, uint64(len(keys)))
+			if err != nil {
+				t.Fatalf("refIdx: %v", err)
+			}
+			wantRoot, err = refMPT.CommitKeysWithVersion(res.ModifiedKeyValueRoots, int64(len(keys)))
+			if err != nil {
+				t.Fatalf("refMPT: %v", err)
+			}
+		}
+
+		dir := t.TempDir()
+		st, err := openAuditorStore(dir, auditorStoreOptions{CacheSizeMB: 16, MaxBucketKeys: maxBucketKeys})
+		if err != nil {
+			t.Fatalf("openAuditorStore: %v", err)
+		}
+		if len(keys) > 0 {
+			ki := make(map[string][]uint64, len(keys))
+			for i, k := range keys {
+				ki[k] = []uint64{uint64(i)}
+			}
+			if err := st.IngestKeysBulk(ctx, ki, uint64(len(keys)), uint64(len(keys)), []byte("kv_size"), nil); err != nil {
+				_ = st.Close()
+				t.Fatalf("IngestKeysBulk: %v", err)
+			}
+			if flushSST {
+				if err := st.db.Flush(); err != nil {
+					_ = st.Close()
+					t.Fatalf("db.Flush: %v", err)
+				}
+			}
+		}
+
+		if checkAdaptiveComShards {
+			snap := st.db.NewSnapshot()
+			_, shards, err := st.planRebuildShards(ctx, snap, 64)
+			_ = snap.Close()
+			if err != nil {
+				_ = st.Close()
+				t.Fatalf("planRebuildShards: %v", err)
+			}
+			comShards := 0
+			for _, sh := range shards {
+				if bytes.HasPrefix(sh.firstKey, []byte("com.")) && bytes.HasPrefix(sh.lastKey, []byte("com.")) {
+					comShards++
+				}
+			}
+			if len(shards) < 32 || comShards < 16 {
+				_ = st.Close()
+				t.Fatalf("expected adaptive sharding to split com.* skew across many shards, got total=%d comShards=%d", len(shards), comShards)
+			}
+		}
+
+		var finalRoot *trieNode
+		var finalLeaves []*trieNode
+		for _, w := range []int{1, 4, 16} {
+			gotHash, rootNode, leaves, err := st.rebuildTopTreeWithWorkers(ctx, w)
+			if err != nil {
+				_ = st.Close()
+				t.Fatalf("rebuildTopTreeWithWorkers(%d): %v", w, err)
+			}
+			if gotHash != wantRoot {
+				_ = st.Close()
+				t.Fatalf("workers=%d root %x != want %x", w, gotHash, wantRoot)
+			}
+			validateTrieInvariants(t, rootNode, leaves, uint32(len(keys)))
+			if w == 16 {
+				finalRoot = rootNode
+				finalLeaves = leaves
+			}
+		}
+
+		if err := st.PersistRebuiltTopTree(finalRoot, finalLeaves, nil); err != nil {
+			_ = st.Close()
+			t.Fatalf("PersistRebuiltTopTree: %v", err)
+		}
+		if st.Root() != wantRoot {
+			_ = st.Close()
+			t.Fatalf("post-persist Root %x != want %x", st.Root(), wantRoot)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Reopen and verify loaded root + incremental StageAndPredict parity.
+		reopened, err := openAuditorStore(dir, auditorStoreOptions{CacheSizeMB: 16, MaxBucketKeys: maxBucketKeys})
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		if reopened.Root() != wantRoot {
+			t.Fatalf("reopened Root %x != want %x", reopened.Root(), wantRoot)
+		}
+
+		if refIdx != nil {
+			extra := map[string][]uint64{
+				"00.new.prefix":     {uint64(len(keys))},
+				"com.new.inserted.": {uint64(len(keys) + 1)},
+				"zz.tail.inserted":  {uint64(len(keys) + 2)},
+			}
+			nextEnd := uint64(len(keys) + 3)
+			res2, err := refIdx.IndexMappedBatch(ctx, &kvstore.MappedBatch{
+				StartLeafIdx: uint64(len(keys)),
+				EndLeafIdx:   nextEnd,
+				KeyIndices:   extra,
+			}, nil, nextEnd)
+			if err != nil {
+				t.Fatalf("refIdx extra: %v", err)
+			}
+			wantRoot2, err := refMPT.CommitKeysWithVersion(res2.ModifiedKeyValueRoots, int64(nextEnd))
+			if err != nil {
+				t.Fatalf("refMPT extra: %v", err)
+			}
+			staged, err := reopened.StageAndPredict(ctx, extra, nextEnd)
+			if err != nil {
+				t.Fatalf("StageAndPredict after parallel rebuild: %v", err)
+			}
+			if staged.candidateRoot != wantRoot2 {
+				_ = staged.Close()
+				t.Fatalf("StageAndPredict root %x != want %x", staged.candidateRoot, wantRoot2)
+			}
+			if err := staged.Commit(true); err != nil {
+				t.Fatalf("Commit: %v", err)
+			}
+			if reopened.Root() != wantRoot2 {
+				t.Fatalf("post-commit Root %x != want %x", reopened.Root(), wantRoot2)
+			}
+		}
+	}
+
+	t.Run("empty_db", func(t *testing.T) {
+		runCase(t, nil, 16, false, false)
+	})
+
+	t.Run("single_key", func(t *testing.T) {
+		runCase(t, []string{"only.key"}, 16, false, false)
+	})
+
+	t.Run("two_keys_strict_prefix", func(t *testing.T) {
+		runCase(t, []string{"a", "aa"}, 16, false, false)
+	})
+
+	t.Run("two_keys_tight_prefix_0x21", func(t *testing.T) {
+		runCase(t, []string{"a", "a!"}, 16, false, false)
+	})
+
+	t.Run("memtable_extreme_prefixes_and_boundaries", func(t *testing.T) {
+		shared := strings.Repeat("com.example.deep.shared.prefix.", 6) + "x/"
+		keys := make([]string, 0, 1220)
+		for i := range 600 {
+			keys = append(keys, fmt.Sprintf("%s%04d", shared, i))
+		}
+		for i := range 600 {
+			keys = append(keys, fmt.Sprintf("org.example.sub%02d.item%04d", i%17, i))
+		}
+		keys = append(keys,
+			"!", "~", "~~", strings.Repeat("~", 16),
+			"a", "a!", "aa", "aaa",
+			strings.Repeat("a", 1024),
+			strings.Repeat("a", 1023)+"b",
+		)
+		runCase(t, keys, 32, false, false)
+	})
+
+	t.Run("flushed_skewed_ct_sstables", func(t *testing.T) {
+		const n = 15000
+		tlds := []string{"io", "dev", "de", "uk"}
+		keys := make([]string, 0, n)
+		for i := range n {
+			switch p := i % 10; {
+			case p < 7: // 70% com.* skew
+				keys = append(keys, fmt.Sprintf("com.tenant%03d.svc%02d.host%05d.", i%250, i%29, i))
+			case p < 9: // 20% net.*
+				keys = append(keys, fmt.Sprintf("net.provider%03d.node%05d.", i%120, i))
+			default: // 10% other TLDs
+				keys = append(keys, fmt.Sprintf("%s.domain%03d.item%05d.", tlds[i%len(tlds)], i%80, i))
+			}
+		}
+		runCase(t, keys, 128, true, true)
+	})
+}
+
+func TestAuditorStore_RebuildTopTree_ContextCanceled(t *testing.T) {
+	ctx := context.Background()
+	st, err := openAuditorStore(t.TempDir(), auditorStoreOptions{CacheSizeMB: 8, MaxBucketKeys: 32})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ki := make(map[string][]uint64, 500)
+	for i := range 500 {
+		ki[fmt.Sprintf("com.example.cancel.%04d", i)] = []uint64{uint64(i)}
+	}
+	if err := st.IngestKeysBulk(ctx, ki, 500, 500, []byte("kv_size"), nil); err != nil {
+		t.Fatalf("IngestKeysBulk: %v", err)
+	}
+
+	cCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	// Empty DB must also respect pre-canceled context consistently across worker counts.
+	emptyStore, err := openAuditorStore(t.TempDir(), auditorStoreOptions{CacheSizeMB: 4})
+	if err != nil {
+		t.Fatalf("open empty: %v", err)
+	}
+	defer func() { _ = emptyStore.Close() }()
+	if _, _, _, err := emptyStore.rebuildTopTreeWithWorkers(cCtx, 1); err == nil {
+		t.Fatal("expected context.Canceled on empty DB (1 worker), got nil")
+	}
+	if _, _, _, err := emptyStore.rebuildTopTreeWithWorkers(cCtx, 16); err == nil {
+		t.Fatal("expected context.Canceled on empty DB (16 workers), got nil")
+	}
+
+	if _, _, _, err := st.RebuildTopTreeFromDB(cCtx); err == nil {
+		t.Fatal("expected context.Canceled error, got nil")
+	}
+}
+
 func BenchmarkTreeHashStack(b *testing.B) {
 	const n = 10000
 	keys := make([][]byte, n)
@@ -547,6 +850,52 @@ func BenchmarkAuditorStore_RebuildTopTreeFromDB(b *testing.B) {
 	}
 	if err := st.IngestKeysBulk(ctx, ki, totalKeys, totalKeys, []byte("kv_size"), nil); err != nil {
 		b.Fatalf("IngestKeysBulk: %v", err)
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, _, _, err := st.RebuildTopTreeFromDB(ctx); err != nil {
+			b.Fatalf("RebuildTopTreeFromDB: %v", err)
+		}
+	}
+}
+
+func BenchmarkAuditorStore_RebuildTopTreeFromDB_Skewed100k(b *testing.B) {
+	ctx := context.Background()
+	st, err := openAuditorStore(b.TempDir(), auditorStoreOptions{CacheSizeMB: 64, MaxBucketKeys: 512})
+	if err != nil {
+		b.Fatalf("open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Realistic CT reversed-DNS distribution (~65% com.*, ~15% net.*, ~10% org.*, ~10% other TLDs)
+	// flushed to on-disk SSTables so Pebble EstimateDiskUsage reflects production Phase 2 layout.
+	const totalKeys = 100000
+	const batchSize = 20000
+	tlds := []string{"io", "dev", "co.uk", "de", "app", "xyz", "edu", "gov"}
+	for start := 0; start < totalKeys; start += batchSize {
+		ki := make(map[string][]uint64, batchSize)
+		for i := start; i < start+batchSize; i++ {
+			var k string
+			switch p := i % 20; {
+			case p < 13: // 65% com.*
+				k = fmt.Sprintf("com.tenant%03d.svc%02d.host%06d.", i%400, i%37, i)
+			case p < 16: // 15% net.*
+				k = fmt.Sprintf("net.provider%03d.node%06d.", i%200, i)
+			case p < 18: // 10% org.*
+				k = fmt.Sprintf("org.project%03d.leaf%06d.", i%150, i)
+			default: // 10% other TLDs
+				k = fmt.Sprintf("%s.domain%03d.item%06d.", tlds[i%len(tlds)], i%100, i)
+			}
+			ki[k] = []uint64{uint64(i)}
+		}
+		end := uint64(start + batchSize)
+		if err := st.IngestKeysBulk(ctx, ki, end, end, []byte("kv_size"), nil); err != nil {
+			b.Fatalf("IngestKeysBulk: %v", err)
+		}
+	}
+	if err := st.db.Flush(); err != nil {
+		b.Fatalf("db.Flush: %v", err)
 	}
 
 	b.ReportAllocs()
