@@ -252,12 +252,6 @@ func (f *TiledFetcher) SetStaticCT(isStatic bool) {
 	f.isStaticCT = isStatic
 }
 
-func (f *TiledFetcher) isStaticCTMode() bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.isStaticCT
-}
-
 // SetSkipTileAuth configures FetchTiles to fetch entry bundles without fetching per-bundle
 // hash tiles (tile/0/*..tile/7/*), returning per-leaf RFC 6962 hashes in LeafBundle.LeafHashes
 // so callers maintaining a running compact range can authenticate entries against signed checkpoints.
@@ -890,25 +884,6 @@ func hashStandardLeaves(entries [][]byte) [][sha256.Size]byte {
 	return hashes
 }
 
-func hashStaticCTLeaves(entries [][]byte) ([][sha256.Size]byte, error) {
-	hashes := make([][sha256.Size]byte, len(entries))
-	h := sha256.New()
-	for i, raw := range entries {
-		leaf, rem, err := sunlight.ReadTileLeaf(raw)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse cached static-ct leaf %d: %w", i, err)
-		}
-		if len(rem) != 0 {
-			return nil, fmt.Errorf("cached static-ct leaf %d has %d trailing bytes", i, len(rem))
-		}
-		h.Reset()
-		h.Write(rfc6962LeafPrefix[:])
-		h.Write(leaf.MerkleTreeLeaf())
-		h.Sum(hashes[i][:0])
-	}
-	return hashes, nil
-}
-
 func (f *TiledFetcher) readLevel0Tile(ctx context.Context, bIdx uint64, p uint8) ([]byte, func(), error) {
 	var tileData []byte
 	var tileRelease func()
@@ -938,25 +913,23 @@ func (f *TiledFetcher) fetchStaticCTBundle(ctx context.Context, bIdx, treeSize u
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch data tile %d: %w", bIdx, err)
 	}
+	// Static-CT parsers emit freshly encoded RFC 6962 MerkleTreeLeaf preimages (never aliasing dataTile),
+	// so the pooled raw data tile buffer can always be returned immediately.
+	if dataPBuf != nil {
+		defer dataPBuf.Release()
+	}
 
 	if skipTileAuth {
 		lb, err := parseStaticCTBundleUnverified(dataTile, bIdx, p, treeSize)
 		if err != nil {
-			if dataPBuf != nil {
-				dataPBuf.Release()
-			}
 			return nil, err
 		}
-		lb.pooledBuf = dataPBuf
 		lb.unauthenticated = true
 		return lb, nil
 	}
 
 	tileData, tileRelease, err := f.readLevel0Tile(ctx, bIdx, p)
 	if err != nil {
-		if dataPBuf != nil {
-			dataPBuf.Release()
-		}
 		return nil, fmt.Errorf("failed to fetch tree tile %d: %w", bIdx, err)
 	}
 	if tileRelease != nil {
@@ -965,18 +938,11 @@ func (f *TiledFetcher) fetchStaticCTBundle(ctx context.Context, bIdx, treeSize u
 
 	lb, err := parseAndVerifyStaticCTBundle(dataTile, tileData, bIdx, p)
 	if err != nil {
-		if dataPBuf != nil {
-			dataPBuf.Release()
-		}
 		return nil, err
 	}
 	if err := f.verifyTileAgainstTreeRoot(ctx, bIdx, lb.StartLeafIdx, len(lb.Leaves), tileData, treeSize, treeHash); err != nil {
-		if dataPBuf != nil {
-			dataPBuf.Release()
-		}
 		return nil, fmt.Errorf("failed to authenticate static-ct tree tile %d against checkpoint root: %w", bIdx, err)
 	}
-	lb.pooledBuf = dataPBuf
 	return lb, nil
 }
 
@@ -1007,13 +973,15 @@ func parseStaticCTBundleUnverified(dataTile []byte, bIdx uint64, p uint8, treeSi
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse static-ct leaf %d in bundle %d: %w", idx, bIdx, err)
 		}
-		rawLeaf := rest[:len(rest)-len(remaining)]
+		// Per c2sp.org/tlog-vindex, pass the authenticated RFC 6962 MerkleTreeLeaf preimage
+		// (excluding unauthenticated Static-CT auxiliary data such as certificate chains).
+		mtl := leaf.MerkleTreeLeaf()
 		var hh [sha256.Size]byte
 		h.Reset()
 		h.Write(rfc6962LeafPrefix[:])
-		h.Write(leaf.MerkleTreeLeaf())
+		h.Write(mtl)
 		h.Sum(hh[:0])
-		leaves = append(leaves, rawLeaf)
+		leaves = append(leaves, mtl)
 		leafHashes = append(leafHashes, hh)
 		rest = remaining
 		idx++
@@ -1090,17 +1058,19 @@ func parseAndVerifyStaticCTBundle(dataTile, treeTile []byte, bIdx uint64, p uint
 		if len(treeTile) < (idx+1)*32 {
 			return nil, fmt.Errorf("%w: static-ct tree tile length %d mismatch: too short for leaf %d in bundle %d", ErrBundleAuthFailed, len(treeTile), idx, bIdx)
 		}
-		rawLeaf := rest[:len(rest)-len(remaining)]
+		// Per c2sp.org/tlog-vindex, pass the authenticated RFC 6962 MerkleTreeLeaf preimage
+		// (excluding unauthenticated Static-CT auxiliary data such as certificate chains).
+		mtl := leaf.MerkleTreeLeaf()
 		var hh [sha256.Size]byte
 		h.Reset()
 		h.Write(rfc6962LeafPrefix[:])
-		h.Write(leaf.MerkleTreeLeaf())
+		h.Write(mtl)
 		h.Sum(hh[:0])
 		expected := treeTile[idx*32 : (idx+1)*32]
 		if !bytes.Equal(hh[:], expected) {
 			return nil, fmt.Errorf("%w: leaf %d in bundle %d hash mismatch against tree tile", ErrBundleAuthFailed, idx, bIdx)
 		}
-		leaves = append(leaves, rawLeaf)
+		leaves = append(leaves, mtl)
 		leafHashes = append(leafHashes, hh)
 		rest = remaining
 		idx++
