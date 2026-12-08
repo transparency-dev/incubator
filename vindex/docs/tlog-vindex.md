@@ -52,7 +52,7 @@ A verifiable index is defined by:
 
 - an _index URL_ (`<index-url>`), the base URL serving the `/keys` and `/values` HTTP lookup endpoints defined in this document; and
 
-- a deterministic _mapping function_ that maps a raw input log entry to a set of canonical keys.
+- a deterministic _mapping function_ that maps an authenticated input log entry (for [RFC 6962][] and [c2sp.org/static-ct-api][static-ct-api] logs, the `MerkleTreeLeaf` preimage hashed as `SHA-256(0x00 || leaf_bytes)`, excluding unauthenticated auxiliary data such as certificate chains) to a set of canonical keys.
 
 An operator MAY use the same base URL for both `<output-log-url>` and `<index-url>`.
 
@@ -66,7 +66,7 @@ A _canonical key_ is a byte string representing a normalized search subject (for
 
 A canonical key MUST be between `1` and `1024` bytes in length, inclusive (`1 <= len(key) <= 1024`). Every byte in a canonical key MUST be a printable ASCII character in the range `0x21` to `0x7E` (`!` through `~`), inclusive. Canonical keys MUST NOT contain `NUL` (`0x00`), space (`0x20`), or ASCII control or whitespace characters.
 
-If the mapping function emits the same canonical key `key` multiple times for a single input log entry at entry index `entry_idx`, duplicates MUST be discarded so that `entry_idx` is recorded at most once for `key`.
+A mapping function MUST be total over all valid input log entries and MUST only emit valid canonical keys (deterministically discarding or encoding any non-canonical data rather than emitting invalid keys). If the mapping function emits the same canonical key `key` multiple times for a single input log entry at entry index `entry_idx`, duplicates MUST be discarded so that `entry_idx` is recorded at most once for `key`.
 
 ### Value logs
 
@@ -188,7 +188,7 @@ mpt-root UFxpN2pP0tW3wQ5xlaluI6r0iIjoc08s2nFK+nnL1uE=
 
 A verifiable index exposes two HTTP GET lookup endpoints under `<index-url>`, alongside the output log's [tiled transparency log][tlog-tiles] endpoints under `<output-log-url>`. All successful (`200 OK`) lookup responses MUST have `Content-Type: text/plain; charset=utf-8`. Servers MAY compress responses (for example, using `gzip`) via standard HTTP `Accept-Encoding` content negotiation, and clients SHOULD support `gzip` response compression.
 
-The endpoints defined in this section MUST NOT serve redirect (`3xx`) responses. Servers MUST respond with a "400 Bad Request" HTTP status code if a query string contains duplicate or unknown parameters, literal `+` characters (clients MUST percent-encode `+` as `%2B`), or malformed percent-encoding. If a server has not yet published its first output log checkpoint, or receives a `values` request with `before` greater than its currently indexed input log tree size, it MUST respond with a "503 Service Unavailable" HTTP status code.
+The endpoints defined in this section MUST NOT serve redirect (`3xx`) responses. Servers MUST respond with a "400 Bad Request" HTTP status code if a query string contains duplicate or unknown parameters, literal `+` characters (clients MUST percent-encode `+` as `%2B`), or malformed percent-encoding. If a server has not yet published its first output log checkpoint, or receives a `values` request with `before` greater than the `input-size` of its latest published output log state commitment, it MUST respond with a "503 Service Unavailable" HTTP status code.
 
 `<index-url>/keys` is mutable (returning the latest output log state commitment), so its HTTP headers SHOULD prevent caching beyond a few seconds. Once a server has indexed input log entries at least up to `before`, `<index-url>/values?key=<key>&before=<before>` is deterministic for a fixed server page-boundary policy, so its caching headers MAY be long-lived. Clients querying `/keys` within its short cache TTL receive the same `input-size`, allowing hot-key initial `/values?key=<key>&before=<input-size>` requests to coalesce at a CDN while continuation pages (`before = prev_first_entry_idx`) align across snapshots and cache indefinitely.
 
@@ -204,7 +204,7 @@ A request MUST specify either the `key` query parameter or the `prefix` query pa
 - `key` specifies an exact key lookup: the server proves whether `<key>` exists in the MPT and, if present, returns its `<key> <base64-value-root>` pair.
 - `prefix` specifies a key prefix lookup: the server proves and returns all `(key, value_root)` pairs in the MPT whose key has `<key-prefix>` as a byte prefix.
 
-The `<key>` or `<key-prefix>` parameter value MUST be percent-encoded per [RFC 3986][]. Clients MUST percent-encode any byte outside the RFC 3986 `unreserved` set (`ALPHA`, `DIGIT`, `-`, `.`, `_`, `~`, in particular query delimiters and `+` as `%2B`). The unescaped value MUST be a valid canonical key (`1` to `1024` bytes in `0x21..0x7E`, see [Canonical keys](#canonical-keys)). If neither or both of `key` and `prefix` are present, or if the unescaped value is not a valid canonical key, the server MUST respond with a "400 Bad Request" HTTP status code.
+The `<key>` or `<key-prefix>` parameter value MUST be percent-encoded per [RFC 3986][]. Clients MUST percent-encode `%` and query delimiters (`&`, `=`, `+`, `#`, `?`, `;`), and SHOULD percent-encode any other byte outside the RFC 3986 `unreserved` set (`ALPHA`, `DIGIT`, `-`, `.`, `_`, `~`). The unescaped value MUST be a valid canonical key (`1` to `1024` bytes in `0x21..0x7E`, see [Canonical keys](#canonical-keys)). If neither or both of `key` and `prefix` are present, or if the unescaped value is not a valid canonical key, the server MUST respond with a "400 Bad Request" HTTP status code.
 
 On a `prefix` query, a server MAY enforce an application-specific prefix policy (for example, rejecting bare TLD queries such as `com.` or `uk.co.` that do not contain a registrable domain). If `<key-prefix>` violates the server's prefix policy, the server MUST respond with a "400 Bad Request" HTTP status code. A server SHOULD enforce a maximum matched key count on `prefix` queries; if the number of keys in the MPT starting with `<key-prefix>` exceeds the server's limit, the server MUST abort the scan and respond with a "413 Content Too Large" HTTP status code.
 
@@ -288,15 +288,15 @@ Value log entries (input log entry indices) for a key are served at
 
     GET <index-url>/values?key=<key>&before=<before>
 
-`<key>` is a required query parameter containing the canonical key (see [Canonical keys](#canonical-keys)), percent-encoded per [RFC 3986][]. Clients MUST percent-encode any byte outside the RFC 3986 `unreserved` set (`ALPHA`, `DIGIT`, `-`, `.`, `_`, `~`).
+`<key>` is a required query parameter containing the canonical key (see [Canonical keys](#canonical-keys)), percent-encoded per [RFC 3986][]. Clients MUST percent-encode `%` and query delimiters (`&`, `=`, `+`, `#`, `?`, `;`), and SHOULD percent-encode any other byte outside the RFC 3986 `unreserved` set (`ALPHA`, `DIGIT`, `-`, `.`, `_`, `~`).
 
 `before` is a required query parameter giving the exclusive upper bound on input log entry indices, encoded as a positive ASCII decimal integer (`1 <= before < 2^64`). On the initial page for a key discovered via `keys`, the client MUST set `before` to the input log tree size (`input-size`) from the `c2sp.org/tlog-vindex-state@v1` payload of the `keys` response, pinning the query to the exact snapshot committed by `value_root`. On continuation pages, the client MUST set `before` to the first (smallest) input log entry index returned on the preceding page.
 
 The server MAY align page boundaries with precomputed storage chunks, provided at least one entry index is returned whenever matching occurrences in `[from, before)` exist.
 
-If `<key>` is missing or is not a valid canonical key, or if `before` is missing or is not a positive ASCII decimal integer (`1 <= before < 2^64`), the server MUST respond with a "400 Bad Request" HTTP status code. Once the server has indexed input log entries at least up to `before`, if `<key>` has zero occurrences in `[from, before)`, the server MUST respond with a "404 Not Found" HTTP status code (unless the server responds with "410 Gone" for a pruned range as described below).
+If `<key>` is missing or is not a valid canonical key, or if `before` is missing or is not a positive ASCII decimal integer (`1 <= before < 2^64`), the server MUST respond with a "400 Bad Request" HTTP status code. Once the `input-size` of the server's latest published output log state commitment is at least `before`, if `<key>` has zero occurrences in `[from, before)`, the server MUST respond with a "404 Not Found" HTTP status code (unless the server responds with "410 Gone" for a pruned range as described below).
 
-In the absence of an ecosystem retention policy, a server MUST NOT prune historical value log entries. Where an ecosystem permits pruning to a horizon `P` (`from <= P <= current_input_size`, where `current_input_size` is the server's currently indexed input log tree size), the server MUST still serve `200 OK` for all `before >= P` whenever `<key>` has one or more occurrences in `[from, before)` (retaining at least each key's highest occurrence `< P` so clients can verify a gapless boundary across `P`), MAY respond with a "410 Gone" HTTP status code for `from < before < P`, and MUST continue returning `404 Not Found` for valid `1 <= before <= from`. Clients that only require occurrences at or above a retention horizon `H >= P` can stop backward pagination once a verified entry index is strictly less than `H` without issuing requests with `before < P`.
+In the absence of an ecosystem retention policy, a server MUST NOT prune historical value log entries. Where an ecosystem permits pruning to a horizon `P` (`from <= P <= current_input_size`, where `current_input_size` is the `input-size` of the server's latest published output log state commitment), the server MUST still serve `200 OK` for all `before >= P` whenever `<key>` has one or more occurrences in `[from, before)` (retaining at least each key's highest occurrence `< P` so clients can verify a gapless boundary across `P`), MAY respond with a "410 Gone" HTTP status code for `from < before < P`, and MUST continue returning `404 Not Found` for valid `1 <= before <= from`. Clients that only require occurrences at or above a retention horizon `H >= P` can stop backward pagination once a verified entry index is strictly less than `H` without issuing requests with `before < P`.
 
 ```
 c2sp.org/tlog-vindex-values@v1
@@ -330,7 +330,7 @@ PXEufxzVxESpCkzsKp7fkkM138tI1fUC1cSzEnEJ+uo=
 
 ## Verifying a Lookup
 
-A client MUST NOT trust any lookup response until all verification steps below succeed.
+A client MUST NOT trust any lookup response until all verification steps below succeed. Non-`200` HTTP responses are unauthenticated error signals and MUST NOT be treated as cryptographic proof of absence or truncation.
 
 ### Verifying the state commitment
 
@@ -398,8 +398,8 @@ Because every state transition of a verifiable index is committed to the output 
 
 3. For each output log entry in sequential order:
    - Parse the `c2sp.org/tlog-vindex-state@v1` payload to obtain `input_origin`, `from`, `input_size`, `input_root`, and `mpt_root`. Check that `input_origin` matches `<input-log-origin>`, `from` matches the index's configured start index, and `prev_size <= input_size <= latest_input_size`.
-   - Verify that `(input_size, input_root)` is Merkle-consistent with `(latest_input_size, latest_input_root)` (checking `input_root = latest_input_root` when `input_size = latest_input_size`).
-   - Fetch the input log entries in `[prev_size, input_size)` and authenticate them against `input_root` (or `latest_input_root`) according to the input log's specification. For each input log entry at `entry_idx` in sequential order, execute the mapping function to obtain the deduplicated set of canonical keys, check that each emitted key is a valid canonical key (see [Canonical keys](#canonical-keys)), append `value_log_leaf_hash(entry_idx)` to the key's value log, and update `(key, value_root)` in the local MPT.
+   - Verify that `(input_size, input_root)` is Merkle-consistent with `(latest_input_size, latest_input_root)` (checking `input_root = SHA-256("")` when `input_size = 0`, and `input_root = latest_input_root` when `input_size = latest_input_size`).
+   - Fetch the input log entries in `[prev_size, input_size)` and authenticate them against `input_root` (or `latest_input_root`) according to the input log's specification. For each input log entry at `entry_idx` in sequential order, execute the mapping function over the authenticated leaf bytes to obtain the deduplicated set of canonical keys, check that each emitted key is a valid canonical key (see [Canonical keys](#canonical-keys)), append `value_log_leaf_hash(entry_idx)` to the key's value log, and update `(key, value_root)` in the local MPT.
    - Check that the local MPT root hash equals `mpt_root`, and set `prev_size = input_size`. Any mismatch proves that the index operator published an invalid state commitment to the output log.
 
 ## Design Rationale
