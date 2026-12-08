@@ -17,17 +17,20 @@ package wire
 import (
 	"bytes"
 	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	mathrand "math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/transparency-dev/formats/log"
 	f_note "github.com/transparency-dev/formats/note"
@@ -381,7 +384,8 @@ func TestMTCVerifier(t *testing.T) {
 }
 
 func TestParseVerifierAndWitnessVerifier(t *testing.T) {
-	skey, vkey, err := note.GenerateKey(rand.Reader, "example.com/log")
+	rng := deterministicRand(t)
+	skey, vkey, err := note.GenerateKey(rng, "example.com/log")
 	if err != nil {
 		t.Fatalf("note.GenerateKey failed: %v", err)
 	}
@@ -411,7 +415,7 @@ func TestParseVerifierAndWitnessVerifier(t *testing.T) {
 	}
 
 	// Cosignature v1 witness key
-	cosigSKey, cosigRawVKey, err := note.GenerateKey(rand.Reader, "witness.example/w1")
+	cosigSKey, cosigRawVKey, err := note.GenerateKey(rng, "witness.example/w1")
 	if err != nil {
 		t.Fatalf("note.GenerateKey failed: %v", err)
 	}
@@ -430,10 +434,7 @@ func TestParseVerifierAndWitnessVerifier(t *testing.T) {
 
 	root := sha256.Sum256([]byte("tree-root"))
 	cpText := fmt.Sprintf("example.com/log\n5\n%s\n", base64.StdEncoding.EncodeToString(root[:]))
-	signed, err := note.Sign(&note.Note{Text: cpText}, signer, cosigSigner)
-	if err != nil {
-		t.Fatalf("note.Sign failed: %v", err)
-	}
+	signed := signDeterministic(t, &note.Note{Text: cpText}, signer, cosigSigner)
 
 	pol, err := BuildPolicy("example.com/log", v, []note.Verifier{wv}, 1)
 	if err != nil {
@@ -448,7 +449,7 @@ func TestParseVerifierAndWitnessVerifier(t *testing.T) {
 	}
 
 	// Fallback witness verifier via standard note key file
-	witSKey, witVKey, err := note.GenerateKey(rand.Reader, "witness.example/note")
+	witSKey, witVKey, err := note.GenerateKey(rng, "witness.example/note")
 	if err != nil {
 		t.Fatalf("GenerateKey failed: %v", err)
 	}
@@ -478,13 +479,14 @@ func TestParseVerifierAndWitnessVerifier(t *testing.T) {
 }
 
 func TestBuildPolicyErrorsAndPolicyFile(t *testing.T) {
-	skey, vkey, err := note.GenerateKey(rand.Reader, "example.com/log")
+	rng := deterministicRand(t)
+	skey, vkey, err := note.GenerateKey(rng, "example.com/log")
 	if err != nil {
 		t.Fatalf("GenerateKey failed: %v", err)
 	}
 	signer, _ := note.NewSigner(skey)
 	v, _ := ParseVerifier(vkey)
-	_, wvkey, _ := note.GenerateKey(rand.Reader, "witness.example/w1")
+	_, wvkey, _ := note.GenerateKey(rng, "witness.example/w1")
 	wv, _ := ParseVerifier(wvkey)
 
 	if _, err := BuildPolicy("", nil, nil, 0); err == nil {
@@ -519,19 +521,20 @@ func TestBuildPolicyErrorsAndPolicyFile(t *testing.T) {
 }
 
 func TestBuildPolicy_CustomOriginAndWitnessThresholds(t *testing.T) {
-	skey, vkey, err := note.GenerateKey(rand.Reader, "signer.example/key")
+	rng := deterministicRand(t)
+	skey, vkey, err := note.GenerateKey(rng, "signer.example/key")
 	if err != nil {
 		t.Fatalf("GenerateKey failed: %v", err)
 	}
 	logSigner, _ := note.NewSigner(skey)
 	logVerifier, _ := ParseVerifier(vkey)
 
-	w1SKey, w1RawVKey, _ := note.GenerateKey(rand.Reader, "witness.example/w1")
+	w1SKey, w1RawVKey, _ := note.GenerateKey(rng, "witness.example/w1")
 	w1Signer, _ := f_note.NewSignerForCosignatureV1(w1SKey)
 	w1CosigVKey, _ := f_note.VKeyToCosignatureV1(w1RawVKey)
 	w1Verifier, _ := ParseWitnessVerifier(w1CosigVKey)
 
-	w2SKey, w2RawVKey, _ := note.GenerateKey(rand.Reader, "witness.example/w2")
+	w2SKey, w2RawVKey, _ := note.GenerateKey(rng, "witness.example/w2")
 	w2Signer, _ := f_note.NewSignerForCosignatureV1(w2SKey)
 	w2CosigVKey, _ := f_note.VKeyToCosignatureV1(w2RawVKey)
 	w2Verifier, _ := ParseWitnessVerifier(w2CosigVKey)
@@ -547,10 +550,7 @@ func TestBuildPolicy_CustomOriginAndWitnessThresholds(t *testing.T) {
 	wrongOriginText := fmt.Sprintf("signer.example/key\n42\n%s\n", base64.StdEncoding.EncodeToString(root[:]))
 
 	// 1. Valid: signed by log + w1 + w2 with custom origin
-	signedAll, err := note.Sign(&note.Note{Text: validCPText}, logSigner, w1Signer, w2Signer)
-	if err != nil {
-		t.Fatalf("Sign failed: %v", err)
-	}
+	signedAll := signDeterministic(t, &note.Note{Text: validCPText}, logSigner, w1Signer, w2Signer)
 	cp, err := pol.Verify(signedAll)
 	if err != nil {
 		t.Fatalf("pol.Verify(signedAll) failed: %v", err)
@@ -560,42 +560,43 @@ func TestBuildPolicy_CustomOriginAndWitnessThresholds(t *testing.T) {
 	}
 
 	// 2. Wrong origin (matches signer name instead of custom origin)
-	signedWrongOrigin, _ := note.Sign(&note.Note{Text: wrongOriginText}, logSigner, w1Signer, w2Signer)
+	signedWrongOrigin := signDeterministic(t, &note.Note{Text: wrongOriginText}, logSigner, w1Signer, w2Signer)
 	if _, err := pol.Verify(signedWrongOrigin); err == nil {
 		t.Fatal("expected failure when checkpoint origin does not match custom origin")
 	}
 
 	// 3. Missing primary log signature (signed by w1 + w2 only)
-	signedNoLog, _ := note.Sign(&note.Note{Text: validCPText}, w1Signer, w2Signer)
+	signedNoLog := signDeterministic(t, &note.Note{Text: validCPText}, w1Signer, w2Signer)
 	if _, err := pol.Verify(signedNoLog); err == nil {
 		t.Fatal("expected failure when primary log signature is missing")
 	}
 
 	// 4. Insufficient witness signatures (only 1 of 2 required)
-	signedOneWit, _ := note.Sign(&note.Note{Text: validCPText}, logSigner, w1Signer)
+	signedOneWit := signDeterministic(t, &note.Note{Text: validCPText}, logSigner, w1Signer)
 	if _, err := pol.Verify(signedOneWit); err == nil {
 		t.Fatal("expected failure when only 1 of 2 required witnesses signed")
 	}
 
 	// 5. Duplicate signature from the same witness (w1 signs twice)
-	signedDupWit, _ := note.Sign(&note.Note{Text: validCPText}, logSigner, w1Signer, w1Signer)
+	signedDupWit := signDeterministic(t, &note.Note{Text: validCPText}, logSigner, w1Signer, w1Signer)
 	if _, err := pol.Verify(signedDupWit); err == nil {
 		t.Fatal("expected failure when duplicate witness signatures do not meet distinct threshold")
 	}
 }
 
 func TestParsePolicyFile_MultiWitnessGroupQuorum(t *testing.T) {
-	skey, vkey, err := note.GenerateKey(rand.Reader, "example.com/log")
+	rng := deterministicRand(t)
+	skey, vkey, err := note.GenerateKey(rng, "example.com/log")
 	if err != nil {
 		t.Fatalf("GenerateKey failed: %v", err)
 	}
 	logSigner, _ := note.NewSigner(skey)
 
-	w1SKey, w1RawVKey, _ := note.GenerateKey(rand.Reader, "witness.example/w1")
+	w1SKey, w1RawVKey, _ := note.GenerateKey(rng, "witness.example/w1")
 	w1Signer, _ := f_note.NewSignerForCosignatureV1(w1SKey)
 	w1VKey, _ := f_note.VKeyToCosignatureV1(w1RawVKey)
 
-	w2SKey, w2RawVKey, _ := note.GenerateKey(rand.Reader, "witness.example/w2")
+	w2SKey, w2RawVKey, _ := note.GenerateKey(rng, "witness.example/w2")
 	w2Signer, _ := f_note.NewSignerForCosignatureV1(w2SKey)
 	w2VKey, _ := f_note.VKeyToCosignatureV1(w2RawVKey)
 
@@ -615,22 +616,20 @@ func TestParsePolicyFile_MultiWitnessGroupQuorum(t *testing.T) {
 	root := sha256.Sum256([]byte("quorum-root"))
 	cpText := fmt.Sprintf("example.com/log\n99\n%s\n", base64.StdEncoding.EncodeToString(root[:]))
 
-	signedBoth, err := note.Sign(&note.Note{Text: cpText}, logSigner, w1Signer, w2Signer)
-	if err != nil {
-		t.Fatalf("Sign failed: %v", err)
-	}
+	signedBoth := signDeterministic(t, &note.Note{Text: cpText}, logSigner, w1Signer, w2Signer)
 	if _, err := pol.Verify(signedBoth); err != nil {
 		t.Fatalf("expected valid quorum checkpoint to pass: %v", err)
 	}
 
-	signedOnlyW1, _ := note.Sign(&note.Note{Text: cpText}, logSigner, w1Signer)
+	signedOnlyW1 := signDeterministic(t, &note.Note{Text: cpText}, logSigner, w1Signer)
 	if _, err := pol.Verify(signedOnlyW1); err == nil {
 		t.Fatal("expected checkpoint with only 1 of 2 quorum witnesses to fail")
 	}
 }
 
 func TestAdversarialSpecStrictness(t *testing.T) {
-	skey, vkey, err := note.GenerateKey(rand.Reader, "example.com/outlog")
+	rng := deterministicRand(t)
+	skey, vkey, err := note.GenerateKey(rng, "example.com/outlog")
 	if err != nil {
 		t.Fatalf("GenerateKey failed: %v", err)
 	}
@@ -703,7 +702,7 @@ func TestAdversarialSpecStrictness(t *testing.T) {
 	if _, err := NewMTCVerifier("example.com/mtc", ed25519.PublicKey("short"), "1.2", "1.3"); err == nil {
 		t.Fatal("expected NewMTCVerifier to reject invalid public key size")
 	}
-	mtcPub, mtcPriv, _ := ed25519.GenerateKey(rand.Reader)
+	mtcPub, mtcPriv, _ := ed25519.GenerateKey(rng)
 	mtcV, err := NewMTCVerifier("example.com/mtc", mtcPub, "44363.48.9", "44363.48.8")
 	if err != nil {
 		t.Fatalf("NewMTCVerifier failed: %v", err)
@@ -754,11 +753,12 @@ func TestAdversarialSpecStrictness(t *testing.T) {
 }
 
 func TestPolicyOrigin(t *testing.T) {
-	_, vkey1, err := note.GenerateKey(rand.Reader, "example.com/log1")
+	rng := deterministicRand(t)
+	_, vkey1, err := note.GenerateKey(rng, "example.com/log1")
 	if err != nil {
 		t.Fatalf("GenerateKey(1) failed: %v", err)
 	}
-	_, vkey2, err := note.GenerateKey(rand.Reader, "example.com/log2")
+	_, vkey2, err := note.GenerateKey(rng, "example.com/log2")
 	if err != nil {
 		t.Fatalf("GenerateKey(2) failed: %v", err)
 	}
@@ -841,22 +841,23 @@ func TestValidateInputOriginBounds(t *testing.T) {
 }
 
 func TestPolicy_ErrWitnessQuorumNotMetAndVerifyLogOnly(t *testing.T) {
-	skey, vkey, err := note.GenerateKey(rand.Reader, "example.com/outlog")
+	rng := deterministicRand(t)
+	skey, vkey, err := note.GenerateKey(rng, "example.com/outlog")
 	if err != nil {
 		t.Fatalf("GenerateKey(log) failed: %v", err)
 	}
 	logSigner, _ := note.NewSigner(skey)
 	logVerifier, _ := ParseVerifier(vkey)
 
-	otherSKey, _, _ := note.GenerateKey(rand.Reader, "example.com/outlog")
+	otherSKey, _, _ := note.GenerateKey(rng, "example.com/outlog")
 	otherLogSigner, _ := note.NewSigner(otherSKey)
 
-	w1SKey, w1RawVKey, _ := note.GenerateKey(rand.Reader, "witness.example/w1")
+	w1SKey, w1RawVKey, _ := note.GenerateKey(rng, "witness.example/w1")
 	w1Signer, _ := f_note.NewSignerForCosignatureV1(w1SKey)
 	w1CosigVKey, _ := f_note.VKeyToCosignatureV1(w1RawVKey)
 	w1Verifier, _ := ParseWitnessVerifier(w1CosigVKey)
 
-	wOldSKey, _, _ := note.GenerateKey(rand.Reader, "witness.example/old")
+	wOldSKey, _, _ := note.GenerateKey(rng, "witness.example/old")
 	wOldSigner, _ := f_note.NewSignerForCosignatureV1(wOldSKey)
 
 	builtPol, err := BuildPolicy("example.com/outlog", logVerifier, []note.Verifier{w1Verifier}, 1)
@@ -872,25 +873,16 @@ func TestPolicy_ErrWitnessQuorumNotMetAndVerifyLogOnly(t *testing.T) {
 	cpText := fmt.Sprintf("example.com/outlog\n12\n%s\n", base64.StdEncoding.EncodeToString(root[:]))
 	wrongOriginText := fmt.Sprintf("other.example/outlog\n12\n%s\n", base64.StdEncoding.EncodeToString(root[:]))
 
-	cpLogOnly, _ := note.Sign(&note.Note{Text: cpText}, logSigner)
-	cpOldWit, _ := note.Sign(&note.Note{Text: cpText}, logSigner, wOldSigner)
-	cpValidWit, _ := note.Sign(&note.Note{Text: cpText}, logSigner, w1Signer)
-	cpWrongLog, _ := note.Sign(&note.Note{Text: cpText}, otherLogSigner)
-	cpWrongOrigin, _ := note.Sign(&note.Note{Text: wrongOriginText}, logSigner)
+	cpLogOnly := signDeterministic(t, &note.Note{Text: cpText}, logSigner)
+	cpOldWit := signDeterministic(t, &note.Note{Text: cpText}, logSigner, wOldSigner)
+	cpValidWit := signDeterministic(t, &note.Note{Text: cpText}, logSigner, w1Signer)
+	cpWrongLog := signDeterministic(t, &note.Note{Text: cpText}, otherLogSigner)
+	cpWrongOrigin := signDeterministic(t, &note.Note{Text: wrongOriginText}, logSigner)
 
-	// Corrupt a known witness signature on a validly log-signed checkpoint.
-	cpCorruptKnownWit := bytes.Clone(cpValidWit)
-	if idx := bytes.LastIndex(cpCorruptKnownWit, []byte("witness.example/w1 ")); idx < 0 {
-		t.Fatal("failed to locate witness signature line")
-	} else {
-		// Flip one base64 payload character after the key hash prefix.
-		pos := len(cpCorruptKnownWit) - 4
-		if cpCorruptKnownWit[pos] == 'A' {
-			cpCorruptKnownWit[pos] = 'B'
-		} else {
-			cpCorruptKnownWit[pos] = 'A'
-		}
-	}
+	// Corrupt a known witness signature on a validly log-signed checkpoint by decoding
+	// the base64 payload, flipping the final signature byte (leaving the 4-byte key hash
+	// prefix intact so note.Open still matches the known verifier), and re-encoding.
+	cpCorruptKnownWit := corruptNoteSignature(t, cpValidWit, "— witness.example/w1 ")
 
 	for _, polTC := range []struct {
 		name string
@@ -957,4 +949,63 @@ func TestPolicy_ErrWitnessQuorumNotMetAndVerifyLogOnly(t *testing.T) {
 	if _, err := witOnlyPol.Verify(cpLogOnly); err == nil || errors.Is(err, ErrWitnessQuorumNotMet) {
 		t.Errorf("Verify(witness-only policy) err = %v, want non-quorum error", err)
 	}
+
+	// Regression: deterministically exercise all 4 final base64 character classes ('A', 'Q', 'g', 'w')
+	// for 76-byte cosignatures (76 mod 3 == 1) to confirm corruption never silently hits padding bits.
+	synctest.Test(t, func(t *testing.T) {
+		seen := make(map[byte]bool, 4)
+		for len(seen) < 4 {
+			signed, err := note.Sign(&note.Note{Text: cpText}, logSigner, w1Signer)
+			if err != nil {
+				t.Fatalf("note.Sign failed: %v", err)
+			}
+			lastB64Char := signed[len(signed)-4]
+			if !seen[lastB64Char] {
+				seen[lastB64Char] = true
+				corrupt := corruptNoteSignature(t, signed, "— witness.example/w1 ")
+				if _, err := builtPol.Verify(corrupt); err == nil || errors.Is(err, ErrWitnessQuorumNotMet) {
+					t.Errorf("Verify(corrupt trailing=%q) err = %v, want non-quorum error", lastB64Char, err)
+				}
+			}
+			time.Sleep(time.Second)
+		}
+	})
+}
+
+func deterministicRand(t *testing.T) *mathrand.ChaCha8 {
+	t.Helper()
+	return mathrand.NewChaCha8(sha256.Sum256([]byte(t.Name())))
+}
+
+func signDeterministic(t *testing.T, n *note.Note, signers ...note.Signer) []byte {
+	t.Helper()
+	var signed []byte
+	var err error
+	synctest.Test(t, func(t *testing.T) {
+		signed, err = note.Sign(n, signers...)
+	})
+	if err != nil {
+		t.Fatalf("note.Sign failed: %v", err)
+	}
+	return signed
+}
+
+func corruptNoteSignature(t *testing.T, signedNote []byte, sigPrefix string) []byte {
+	t.Helper()
+	idx := bytes.LastIndex(signedNote, []byte(sigPrefix))
+	if idx < 0 {
+		t.Fatalf("signature line %q not found in note", sigPrefix)
+	}
+	b64Start := idx + len(sigPrefix)
+	nl := bytes.IndexByte(signedNote[b64Start:], '\n')
+	if nl < 0 {
+		t.Fatalf("unterminated signature line %q in note", sigPrefix)
+	}
+	rawSig, err := base64.StdEncoding.DecodeString(string(signedNote[b64Start : b64Start+nl]))
+	if err != nil || len(rawSig) <= 4 {
+		t.Fatalf("failed to decode signature %q: len=%d err=%v", sigPrefix, len(rawSig), err)
+	}
+	rawSig[len(rawSig)-1] ^= 0xff
+	corruptB64 := base64.StdEncoding.EncodeToString(rawSig)
+	return slices.Concat(signedNote[:b64Start], []byte(corruptB64), signedNote[b64Start+nl:])
 }
