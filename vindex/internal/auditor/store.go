@@ -694,7 +694,7 @@ func buildSubtreeFromItems(p bitPrefix, items []keyLeafPair, maxBucketKeys int) 
 	if len(items) <= maxBucketKeys || p.depth >= 8192 {
 		var st treeHashStack
 		for _, it := range items {
-			st.push(it.key, it.leafHash)
+			st.pushOwned(it.key, it.leafHash)
 		}
 		h, _ := st.finish()
 		lf := &trieNode{
@@ -1056,24 +1056,384 @@ func (s *auditorStore) IngestKeysBulk(ctx context.Context, keyIndices map[string
 	return nil
 }
 
-// RebuildTopTreeFromDB performs a single sequential scan over all 'k' records in Pebble,
+// RebuildTopTreeFromDB scans all 'k' records in Pebble across a single consistent snapshot,
 // constructing the adaptive bit-prefix top-of-tree and computing the exact mpt_root in
-// O(maxBucketKeys * depth) RAM. Returns the candidate root hash, rebuilt root node,
+// O(workers * maxBucketKeys * depth) RAM. It partitions the keyspace into up to 64 balanced
+// bit-prefix shards using Pebble's EstimateDiskUsage and splitBit (adapting to skewed key
+// distributions such as reversed-DNS CT or SumDB) and processes shards concurrently with up to
+// 16 workers via LPT work-stealing. Returns the candidate root hash, rebuilt root node,
 // and non-empty leaf bucket descriptors ready for PersistRebuiltTopTree.
 func (s *auditorStore) RebuildTopTreeFromDB(ctx context.Context) ([sha256.Size]byte, *trieNode, []*trieNode, error) {
+	const maxRebuildWorkers = 16
+	numWorkers := min(max(1, runtime.GOMAXPROCS(0)), maxRebuildWorkers)
+	return s.rebuildTopTreeWithWorkers(ctx, numWorkers)
+}
+
+type rebuildShard struct {
+	node     *trieNode // placeholder leaf in planning skeleton
+	prefix   bitPrefix
+	firstKey []byte // canonical key (without 'k' prefix)
+	lastKey  []byte // canonical key (without 'k' prefix)
+	estBytes uint64 // Pebble EstimateDiskUsage over [firstKey, lastKey]
+}
+
+func (s *auditorStore) rebuildTopTreeWithWorkers(ctx context.Context, numWorkers int) ([sha256.Size]byte, *trieNode, []*trieNode, error) {
 	// Release Phase 1 hot-key cache before Phase 2 scanning to minimize peak RSS.
 	s.clearHot()
 
-	iter, err := s.db.NewIter(&pebble.IterOptions{
+	snap := s.db.NewSnapshot()
+	defer func() { _ = snap.Close() }()
+
+	if numWorkers <= 1 {
+		newRoot, allLeaves, err := s.buildShardSubtree(ctx, snap, bitPrefix{depth: 0})
+		if err != nil {
+			return [sha256.Size]byte{}, nil, nil, err
+		}
+		if newRoot.empty {
+			return emptyMPTHash, newRoot, allLeaves, nil
+		}
+		return newRoot.hash, newRoot, allLeaves, nil
+	}
+
+	// Oversample shards 4x relative to workers (capped at 64) for dynamic work-stealing.
+	targetShards := min(64, max(16, numWorkers*4))
+	topRoot, shards, err := s.planRebuildShards(ctx, snap, targetShards)
+	if err != nil {
+		return [sha256.Size]byte{}, nil, nil, err
+	}
+	if len(shards) == 0 {
+		return emptyMPTHash, topRoot, nil, nil
+	}
+	if len(shards) == 1 {
+		newRoot, allLeaves, err := s.buildShardSubtree(ctx, snap, bitPrefix{depth: 0})
+		if err != nil {
+			return [sha256.Size]byte{}, nil, nil, err
+		}
+		if newRoot.empty {
+			return emptyMPTHash, newRoot, allLeaves, nil
+		}
+		return newRoot.hash, newRoot, allLeaves, nil
+	}
+
+	type shardResult struct {
+		root   *trieNode
+		leaves []*trieNode
+	}
+	results := make([]shardResult, len(shards))
+
+	// Schedule largest shards first (LPT) so no straggler shard lands at the tail.
+	jobOrder := make([]int, len(shards))
+	for i := range shards {
+		jobOrder[i] = i
+	}
+	slices.SortFunc(jobOrder, func(a, b int) int {
+		if shards[a].estBytes != shards[b].estBytes {
+			if shards[a].estBytes > shards[b].estBytes {
+				return -1
+			}
+			return 1
+		}
+		return a - b
+	})
+
+	jobs := make(chan int, len(shards))
+	for _, idx := range jobOrder {
+		jobs <- idx
+	}
+	close(jobs)
+
+	workers := min(numWorkers, len(shards))
+	g, gCtx := errgroup.WithContext(ctx)
+	for range workers {
+		g.Go(func() error {
+			for shardIdx := range jobs {
+				if gCtx.Err() != nil {
+					return gCtx.Err()
+				}
+				subRoot, subLeaves, err := s.buildShardSubtree(gCtx, snap, shards[shardIdx].prefix)
+				if err != nil {
+					return err
+				}
+				results[shardIdx] = shardResult{root: subRoot, leaves: subLeaves}
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return [sha256.Size]byte{}, nil, nil, err
+	}
+
+	// Stitch completed shard subtrees back into the planning skeleton and recompute only
+	// skeleton internal nodes above the stitched roots (each shard subtree is already hashed).
+	totalLeaves := 0
+	isShardRoot := make(map[*trieNode]struct{}, len(shards))
+	for i := range shards {
+		subRoot := results[i].root
+		totalLeaves += len(results[i].leaves)
+		isShardRoot[subRoot] = struct{}{}
+
+		shNode := shards[i].node
+		parent := shNode.parent
+		subRoot.parent = parent
+		if parent == nil {
+			topRoot = subRoot
+		} else if parent.left == shNode {
+			parent.left = subRoot
+		} else {
+			parent.right = subRoot
+		}
+	}
+
+	var recomputeSkeleton func(n *trieNode)
+	recomputeSkeleton = func(n *trieNode) {
+		if n == nil || n.isLeaf {
+			return
+		}
+		if _, stop := isShardRoot[n]; stop {
+			return
+		}
+		recomputeSkeleton(n.left)
+		recomputeSkeleton(n.right)
+		n.recomputeFromChildren()
+	}
+	recomputeSkeleton(topRoot)
+
+	allLeaves := make([]*trieNode, 0, totalLeaves)
+	for i := range results {
+		allLeaves = append(allLeaves, results[i].leaves...)
+	}
+	if topRoot.empty {
+		return emptyMPTHash, topRoot, allLeaves, nil
+	}
+	return topRoot.hash, topRoot, allLeaves, nil
+}
+
+// planRebuildShards builds a lightweight top-of-tree skeleton partitioning all 'k' records
+// in snap into up to targetShards non-empty, lexicographically ordered bit-prefix shards.
+// It greedily splits the shard with the largest Pebble EstimateDiskUsage (tie-breaking on
+// shallowest prefix depth so memtable-only DBs and single-block ranges split evenly).
+func (s *auditorStore) planRebuildShards(ctx context.Context, snap *pebble.Snapshot, targetShards int) (*trieNode, []rebuildShard, error) {
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	planIter, err := snap.NewIter(&pebble.IterOptions{
 		LowerBound: []byte{prefixKeyByte},
 		UpperBound: []byte{prefixKeyByte + 1},
 	})
 	if err != nil {
-		return [sha256.Size]byte{}, nil, nil, err
+		return nil, nil, err
+	}
+	defer func() { _ = planIter.Close() }()
+
+	if !planIter.First() {
+		if err := planIter.Error(); err != nil {
+			return nil, nil, err
+		}
+		emptyRoot := &trieNode{prefix: bitPrefix{depth: 0}, isLeaf: true, empty: true, hash: emptyMPTHash}
+		return emptyRoot, nil, nil
+	}
+	firstKey := bytes.Clone(planIter.Key()[1:])
+	if !planIter.Last() {
+		if err := planIter.Error(); err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, errors.New("internal error: planRebuildShards Last() failed after First()")
+	}
+	lastKey := bytes.Clone(planIter.Key()[1:])
+
+	topRoot := &trieNode{prefix: bitPrefix{depth: 0}, isLeaf: true}
+	estimateRange := func(first, last []byte) (uint64, error) {
+		if bytes.Equal(first, last) {
+			return 0, nil
+		}
+		start := make([]byte, 1+len(first))
+		start[0] = prefixKeyByte
+		copy(start[1:], first)
+		end := make([]byte, 1+len(last))
+		end[0] = prefixKeyByte
+		copy(end[1:], last)
+		return s.db.EstimateDiskUsage(start, end)
+	}
+	est0, err := estimateRange(firstKey, lastKey)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	shards := []rebuildShard{{
+		node:     topRoot,
+		prefix:   topRoot.prefix,
+		firstKey: firstKey,
+		lastKey:  lastKey,
+		estBytes: est0,
+	}}
+
+	for len(shards) < targetShards {
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+
+		// Pick the splittable shard with largest estimated disk usage, tie-breaking by shallowest depth.
+		bestIdx := -1
+		for i := range shards {
+			sh := &shards[i]
+			if bytes.Equal(sh.firstKey, sh.lastKey) || sh.prefix.depth >= 8192 {
+				continue
+			}
+			if bestIdx == -1 ||
+				sh.estBytes > shards[bestIdx].estBytes ||
+				(sh.estBytes == shards[bestIdx].estBytes && sh.prefix.depth < shards[bestIdx].prefix.depth) {
+				bestIdx = i
+			}
+		}
+		if bestIdx == -1 {
+			break
+		}
+
+		sh := shards[bestIdx]
+		b := splitBit(sh.firstKey, sh.lastKey)
+		if b < int(sh.prefix.depth) || b >= 8192 {
+			return nil, nil, fmt.Errorf("internal error: invalid splitBit %d for shard depth %d", b, sh.prefix.depth)
+		}
+
+		// Advance sh.node down shared prefix bits [sh.prefix.depth, b), placing empty leaves on unused siblings.
+		curNode := sh.node
+		curPrefix := sh.prefix
+		for d := int(curPrefix.depth); d < b; d++ {
+			bit := bitAt(sh.firstKey, d)
+			emptySibling := &trieNode{
+				prefix: curPrefix.child(1 - bit),
+				isLeaf: true,
+				empty:  true,
+				hash:   emptyMPTHash,
+				parent: curNode,
+			}
+			nextNode := &trieNode{
+				prefix: curPrefix.child(bit),
+				isLeaf: true,
+				parent: curNode,
+			}
+			curNode.prefix = bitPrefix{depth: curPrefix.depth}
+			curNode.isLeaf = false
+			curNode.empty = false
+			curNode.count = 0
+			curNode.hash = [sha256.Size]byte{}
+			if bit == 0 {
+				curNode.left = nextNode
+				curNode.right = emptySibling
+			} else {
+				curNode.left = emptySibling
+				curNode.right = nextNode
+			}
+			curNode = nextNode
+			curPrefix = nextNode.prefix
+		}
+
+		leftPrefix := curPrefix.child(0)
+		rightPrefix := curPrefix.child(1)
+		leftNode := &trieNode{
+			prefix: leftPrefix,
+			isLeaf: true,
+			parent: curNode,
+		}
+		rightNode := &trieNode{
+			prefix: rightPrefix,
+			isLeaf: true,
+			parent: curNode,
+		}
+		curNode.prefix = bitPrefix{depth: curPrefix.depth}
+		curNode.isLeaf = false
+		curNode.empty = false
+		curNode.count = 0
+		curNode.hash = [sha256.Size]byte{}
+		curNode.left = leftNode
+		curNode.right = rightNode
+
+		_, leftUpper := leftPrefix.pebbleBounds(prefixKeyByte)
+		rightLower, _ := rightPrefix.pebbleBounds(prefixKeyByte)
+
+		if !planIter.SeekLT(leftUpper) {
+			if err := planIter.Error(); err != nil {
+				return nil, nil, err
+			}
+			return nil, nil, fmt.Errorf("internal error: empty left shard after split at bit %d", b)
+		}
+		leftLastKey := bytes.Clone(planIter.Key()[1:])
+		if !leftPrefix.matches(leftLastKey) || bytes.Compare(leftLastKey, sh.firstKey) < 0 {
+			return nil, nil, fmt.Errorf("internal error: left shard boundary key %q out of range at bit %d", leftLastKey, b)
+		}
+
+		if !planIter.SeekGE(rightLower) {
+			if err := planIter.Error(); err != nil {
+				return nil, nil, err
+			}
+			return nil, nil, fmt.Errorf("internal error: empty right shard after split at bit %d", b)
+		}
+		rightFirstKey := bytes.Clone(planIter.Key()[1:])
+		if !rightPrefix.matches(rightFirstKey) || bytes.Compare(rightFirstKey, sh.lastKey) > 0 {
+			return nil, nil, fmt.Errorf("internal error: right shard boundary key %q out of range at bit %d", rightFirstKey, b)
+		}
+
+		leftEst, err := estimateRange(sh.firstKey, leftLastKey)
+		if err != nil {
+			return nil, nil, err
+		}
+		rightEst, err := estimateRange(rightFirstKey, sh.lastKey)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		leftShard := rebuildShard{
+			node:     leftNode,
+			prefix:   leftPrefix,
+			firstKey: sh.firstKey,
+			lastKey:  leftLastKey,
+			estBytes: leftEst,
+		}
+		rightShard := rebuildShard{
+			node:     rightNode,
+			prefix:   rightPrefix,
+			firstKey: rightFirstKey,
+			lastKey:  sh.lastKey,
+			estBytes: rightEst,
+		}
+		shards = slices.Replace(shards, bestIdx, bestIdx+1, leftShard, rightShard)
+	}
+
+	if err := planIter.Error(); err != nil {
+		return nil, nil, err
+	}
+	return topRoot, shards, nil
+}
+
+// buildShardSubtree streams all 'k' records matching rootPrefix from snap, building the
+// adaptive bit-prefix subtree rooted at rootPrefix and returning its root and non-empty leaves.
+func (s *auditorStore) buildShardSubtree(ctx context.Context, snap *pebble.Snapshot, rootPrefix bitPrefix) (*trieNode, []*trieNode, error) {
+	lower, upper := rootPrefix.pebbleBounds(prefixKeyByte)
+	iter, err := snap.NewIter(&pebble.IterOptions{
+		LowerBound: lower,
+		UpperBound: upper,
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 	defer func() { _ = iter.Close() }()
 
 	// Single-item lookahead cursor over the sequential Pebble iterator.
+	// Keys are copied into an append-only chunked arena to avoid one heap allocation per key.
+	const keyArenaChunk = 16384
+	var keyArena []byte
+	cloneKey := func(src []byte) []byte {
+		if len(src) == 0 {
+			return nil
+		}
+		if len(src) > cap(keyArena)-len(keyArena) {
+			keyArena = make([]byte, 0, max(keyArenaChunk, len(src)))
+		}
+		start := len(keyArena)
+		keyArena = append(keyArena, src...)
+		return keyArena[start : start+len(src) : start+len(src)]
+	}
+
 	hasCur := iter.First()
 	var peekItem keyLeafPair
 	hasPeek := false
@@ -1092,12 +1452,13 @@ func (s *auditorStore) RebuildTopTreeFromDB(ctx context.Context) ([sha256.Size]b
 		}
 		var lh [sha256.Size]byte
 		copy(lh[:], val[16:48])
-		it := keyLeafPair{key: bytes.Clone(kBytes), leafHash: lh}
+		it := keyLeafPair{key: cloneKey(kBytes), leafHash: lh}
 		hasCur = iter.Next()
 		return it, true, nil
 	}
 
 	var allLeaves []*trieNode
+	var workerStack treeHashStack
 	var build func(p bitPrefix, buffered []keyLeafPair) (*trieNode, error)
 	build = func(p bitPrefix, buffered []keyLeafPair) (*trieNode, error) {
 		if ctx.Err() != nil {
@@ -1106,9 +1467,6 @@ func (s *auditorStore) RebuildTopTreeFromDB(ctx context.Context) ([sha256.Size]b
 		items := buffered
 		overflow := len(items) > s.maxBucketKeys && p.depth < 8192
 		if !overflow {
-			if items == nil {
-				items = make([]keyLeafPair, 0, min(s.maxBucketKeys+1, 64))
-			}
 			for {
 				it, ok, err := nextItem()
 				if err != nil {
@@ -1122,6 +1480,9 @@ func (s *auditorStore) RebuildTopTreeFromDB(ctx context.Context) ([sha256.Size]b
 					hasPeek = true
 					break
 				}
+				if items == nil {
+					items = make([]keyLeafPair, 0, min(s.maxBucketKeys+1, 4096))
+				}
 				items = append(items, it)
 				if len(items) > s.maxBucketKeys && p.depth < 8192 {
 					overflow = true
@@ -1133,11 +1494,12 @@ func (s *auditorStore) RebuildTopTreeFromDB(ctx context.Context) ([sha256.Size]b
 			if len(items) == 0 {
 				return &trieNode{prefix: p, isLeaf: true, empty: true, hash: emptyMPTHash}, nil
 			}
-			var st treeHashStack
+			workerStack.reset()
 			for _, it := range items {
-				st.push(it.key, it.leafHash)
+				workerStack.pushOwned(it.key, it.leafHash)
 			}
-			h, _ := st.finish()
+			h, _ := workerStack.finish()
+			workerStack.reset()
 			lf := &trieNode{prefix: p, isLeaf: true, empty: false, count: uint32(len(items)), hash: h}
 			allLeaves = append(allLeaves, lf)
 			return lf, nil
@@ -1191,20 +1553,17 @@ func (s *auditorStore) RebuildTopTreeFromDB(ctx context.Context) ([sha256.Size]b
 		return internal, nil
 	}
 
-	newRoot, err := build(bitPrefix{depth: 0}, nil)
+	newRoot, err := build(rootPrefix, nil)
 	if err != nil {
-		return [sha256.Size]byte{}, nil, nil, err
+		return nil, nil, err
 	}
 	if err := iter.Error(); err != nil {
-		return [sha256.Size]byte{}, nil, nil, err
+		return nil, nil, err
 	}
 	if hasCur || hasPeek {
-		return [sha256.Size]byte{}, nil, nil, errors.New("internal error: RebuildTopTreeFromDB did not consume all keys")
+		return nil, nil, errors.New("internal error: RebuildTopTreeFromDB did not consume all keys")
 	}
-	if newRoot.empty {
-		return emptyMPTHash, newRoot, allLeaves, nil
-	}
-	return newRoot.hash, newRoot, allLeaves, nil
+	return newRoot, allLeaves, nil
 }
 
 // PersistRebuiltTopTree replaces all persisted 'b' bucket descriptors with non-empty leaves in a

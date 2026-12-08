@@ -101,8 +101,14 @@ type treeHashStack struct {
 // push adds the next leaf (key, leafHash) in strictly increasing lexicographical key order.
 // The caller may reuse key's backing array after push returns (push clones key bytes).
 func (s *treeHashStack) push(key []byte, leafHash [sha256.Size]byte) {
+	s.pushOwned(bytes.Clone(key), leafHash)
+}
+
+// pushOwned adds the next leaf (key, leafHash) in strictly increasing lexicographical key order
+// without cloning key. The caller must ensure key's backing bytes remain immutable until finish.
+func (s *treeHashStack) pushOwned(key []byte, leafHash [sha256.Size]byte) {
 	s.frames = append(s.frames, treeHashFrame{
-		key:  bytes.Clone(key),
+		key:  key,
 		hash: leafHash,
 	})
 	for len(s.frames) >= 3 {
@@ -120,6 +126,11 @@ func (s *treeHashStack) push(key []byte, leafHash [sha256.Size]byte) {
 		s.frames[n-2] = s.frames[n-1]
 		s.frames = s.frames[:n-1]
 	}
+}
+
+func (s *treeHashStack) reset() {
+	clear(s.frames[:cap(s.frames)])
+	s.frames = s.frames[:0]
 }
 
 // finish folds remaining right-spine frames and returns the exact subtree root hash.
