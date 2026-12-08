@@ -312,7 +312,6 @@ func (h *testHarness) baseConfig() Config {
 		WASMHost:        h.wasmHost,
 		DBPath:          ":memory:",
 		DBCacheSizeMB:   8,
-		MPTDir:          ":memory:",
 	}
 }
 
@@ -356,14 +355,12 @@ func TestAuditor_HonestSyncPersistenceAndNoDuplicateIndexing(t *testing.T) {
 	ctx := context.Background()
 	h := newTestHarness(t)
 	dbDir := t.TempDir()
-	mptDir := diskMPTDir(t)
 
 	h.inLog.AppendFormat("persist-leaf-", 15)
 	root0 := h.commitHonestState(t, 5, 0)
 
 	cfg := h.baseConfig()
 	cfg.DBPath = dbDir
-	cfg.MPTDir = mptDir
 
 	v1, err := New(cfg)
 	if err != nil {
@@ -425,49 +422,27 @@ func TestAuditor_GenesisCoarseCheckpointAndChunkRollover(t *testing.T) {
 	wantRoot := h.commitHonestState(t, 600, 0)
 
 	dbDir := t.TempDir()
-	mptDir := diskMPTDir(t)
 
-	// Simulate an interrupted genesis backfill run that completed a coarse MPT checkpoint at 128
-	// and indexed KV slabs up to 200 before crashing with output_watermark == 0.
+	// Simulate an interrupted genesis backfill run that completed Phase 1 bulk ingestion
+	// up to 200 before crashing with output_watermark == 0.
 	{
-		db, err := kvstore.Open(dbDir, &kvstore.Options{CacheSizeMB: 8, ChunkSize: 64})
+		st, err := openAuditorStore(dbDir, auditorStoreOptions{CacheSizeMB: 8})
 		if err != nil {
-			t.Fatalf("kvstore.Open failed: %v", err)
+			t.Fatalf("openAuditorStore failed: %v", err)
 		}
-		mptMgr, err := mpt.Open(mptDir)
-		if err != nil {
-			t.Fatalf("mpt.Open failed: %v", err)
+		ki := make(map[string][]uint64, 200)
+		for i := range 200 {
+			ki[string(h.inLog.leaves[i])] = []uint64{uint64(i)}
 		}
-		idx := kvstore.NewKVIndexer(db)
-		ki1 := make(map[string][]uint64, 128)
-		for i := range 128 {
-			ki1[string(h.inLog.leaves[i])] = []uint64{uint64(i)}
+		if err := st.IngestKeysBulk(ctx, ki, 600, 200, keyVerifierKVSize, nil); err != nil {
+			t.Fatalf("IngestKeysBulk failed: %v", err)
 		}
-		res1, err := idx.IndexMappedBatch(ctx, &kvstore.MappedBatch{StartLeafIdx: 0, EndLeafIdx: 128, KeyIndices: ki1}, nil, 600)
-		if err != nil {
-			t.Fatalf("IndexMappedBatch 1 failed: %v", err)
-		}
-		_ = db.Sync()
-		_ = mptMgr.SetKeyBatch(res1.ModifiedKeyValueRoots)
-		_, _ = mptMgr.Snap(128)
-		_ = mptMgr.Persist()
-
-		ki2 := make(map[string][]uint64, 72)
-		for i := 128; i < 200; i++ {
-			ki2[string(h.inLog.leaves[i])] = []uint64{uint64(i)}
-		}
-		if _, err := idx.IndexMappedBatch(ctx, &kvstore.MappedBatch{StartLeafIdx: 128, EndLeafIdx: 200, KeyIndices: ki2}, nil, 600); err != nil {
-			t.Fatalf("IndexMappedBatch 2 failed: %v", err)
-		}
-		_ = db.Sync()
-		_ = mptMgr.Close()
-		_ = db.Close()
+		_ = st.Sync()
+		_ = st.Close()
 	}
 
 	v := h.newVerifier(t, func(c *Config) {
 		c.DBPath = dbDir
-		c.MPTDir = mptDir
-		c.ChunkSize = 64
 		c.CommitBatchSize = 64
 		c.CoarseCheckpointInterval = 128
 	})
@@ -483,14 +458,12 @@ func TestAuditor_GenesisCoarseCheckpointAndChunkRollover(t *testing.T) {
 	wrongFrom := uint64(5)
 	badCfg := h.baseConfig()
 	badCfg.DBPath = dbDir
-	badCfg.MPTDir = mptDir
 	badCfg.ExpectedFrom = &wrongFrom
 	if _, err := New(badCfg); err == nil {
 		t.Fatal("expected New() to reject mismatched ExpectedFrom against persisted DB")
 	}
 	badOriginCfg := h.baseConfig()
 	badOriginCfg.DBPath = dbDir
-	badOriginCfg.MPTDir = mptDir
 	badOriginCfg.InputLogOrigin = "other.example.com/inputlog"
 	if _, err := New(badOriginCfg); err == nil {
 		t.Fatal("expected New() to reject mismatched InputLogOrigin against persisted DB")
@@ -523,7 +496,6 @@ func TestAuditor_AdversarialTamperAndForensicStateFreeze(t *testing.T) {
 			WASMHost:        h.wasmHost,
 			DBPath:          dbDir,
 			DBCacheSizeMB:   8,
-			MPTDir:          ":memory:",
 		})
 		if err != nil {
 			t.Fatalf("auditor.New failed: %v", err)
@@ -551,20 +523,19 @@ func TestAuditor_AdversarialTamperAndForensicStateFreeze(t *testing.T) {
 		}
 		_ = v.Close()
 
-		// Forensic freeze: KeyMetaKVSize remains 5 and leaves [5..10) were never committed to Pebble.
-		db, err := kvstore.Open(dbDir, &kvstore.Options{CacheSizeMB: 8})
+		// Forensic freeze: keyVerifierKVSize remains 5 and leaves [5..10) were never committed to Pebble.
+		st, err := openAuditorStore(dbDir, auditorStoreOptions{CacheSizeMB: 8})
 		if err != nil {
-			t.Fatalf("kvstore.Open failed: %v", err)
+			t.Fatalf("openAuditorStore failed: %v", err)
 		}
-		defer func() { _ = db.Close() }()
-		if kvSize, err := db.GetUint64(kvstore.KeyMetaKVSize); err != nil || kvSize != 5 {
-			t.Fatalf("KeyMetaKVSize = %d (err=%v), want 5", kvSize, err)
+		defer func() { _ = st.Close() }()
+		if kvSize, err := st.GetUint64(keyVerifierKVSize); err != nil || kvSize != 5 {
+			t.Fatalf("keyVerifierKVSize = %d (err=%v), want 5", kvSize, err)
 		}
 		for i := 5; i < 10; i++ {
-			kh := sha256.Sum256(fmt.Appendf(nil, "forensic-leaf-%d", i))
-			res, err := db.Lookup(kh, nil, 10, 10)
-			if err != nil || (res != nil && len(res.MatchedIndices) > 0) {
-				t.Fatalf("unverified leaf %d leaked into Pebble: %+v (err=%v)", i, res, err)
+			cr, err := st.loadKeyCR(fmt.Sprintf("forensic-leaf-%d", i))
+			if err != nil || cr.count > 0 {
+				t.Fatalf("unverified leaf %d leaked into Pebble: count=%d (err=%v)", i, cr.count, err)
 			}
 		}
 	})
@@ -832,7 +803,6 @@ func TestAuditor_HTTPTiledOutputAndInputLogsEndToEnd(t *testing.T) {
 		ExpectedFrom:    &fromVal,
 		DBPath:          ":memory:",
 		DBCacheSizeMB:   8,
-		MPTDir:          ":memory:",
 	})
 	if err != nil {
 		t.Fatalf("New(HTTP tiled logs) failed: %v", err)
@@ -860,7 +830,6 @@ func TestAuditor_HTTPTiledOutputAndInputLogsEndToEnd(t *testing.T) {
 		ExpectedFrom:    &fromVal,
 		DBPath:          ":memory:",
 		DBCacheSizeMB:   8,
-		MPTDir:          ":memory:",
 	})
 	if err != nil {
 		t.Fatalf("New(vTamper) failed: %v", err)
@@ -871,7 +840,7 @@ func TestAuditor_HTTPTiledOutputAndInputLogsEndToEnd(t *testing.T) {
 	}
 }
 
-func TestAuditor_WitnessPolicyExpectedFromAndStartupMPTCatchUp(t *testing.T) {
+func TestAuditor_WitnessPolicyExpectedFromAndRestartPersistence(t *testing.T) {
 	ctx := context.Background()
 	h := newTestHarness(t)
 
@@ -927,14 +896,13 @@ func TestAuditor_WitnessPolicyExpectedFromAndStartupMPTCatchUp(t *testing.T) {
 		c.OutputLogPolicy = outPolicy
 		c.ExpectedFrom = &fromVal
 		c.DBPath = dbDir
-		c.MPTDir = ":memory:"
 	})
 	if err := v1.VerifyOnce(ctx); err != nil {
 		t.Fatalf("v1 VerifyOnce failed: %v", err)
 	}
 	_ = v1.Close()
 
-	// 3. Simulate crash between Pebble commit and MPT fsync by reopening dbDir with an empty in-memory MPT
+	// 3. Reopen persisted Pebble store and continue verifying subsequent Output Log leaves.
 	root10From2 := h.commitHonestState(t, 10, fromVal)
 	_, unwitnessedOutCP2 := h.outLog.SignCheckpoint(2)
 	parsedOutNote2, _ := note.Open(unwitnessedOutCP2, note.VerifierList(h.outVerifier))
@@ -945,13 +913,12 @@ func TestAuditor_WitnessPolicyExpectedFromAndStartupMPTCatchUp(t *testing.T) {
 		c.OutputLogPolicy = outPolicy
 		c.ExpectedFrom = &fromVal
 		c.DBPath = dbDir
-		c.MPTDir = ":memory:"
 	})
 	if err := v2.VerifyOnce(ctx); err != nil {
-		t.Fatalf("v2 VerifyOnce after simulated MPT lag failed: %v", err)
+		t.Fatalf("v2 VerifyOnce after reopen failed: %v", err)
 	}
 	if st2 := v2.Status(); st2.VerifiedOutputSize != 2 || st2.VerifiedInputSize != 10 || st2.LastVerifiedRoot != root10From2 {
-		t.Fatalf("unexpected v2 status after startup MPT catch-up: %+v", st2)
+		t.Fatalf("unexpected v2 status after reopen: %+v", st2)
 	}
 }
 

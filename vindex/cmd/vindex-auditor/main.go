@@ -21,13 +21,17 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/transparency-dev/incubator/vindex/internal/auditor"
+	"github.com/transparency-dev/incubator/vindex/internal/server"
 	"github.com/transparency-dev/incubator/vindex/internal/wasmhost"
 	"github.com/transparency-dev/incubator/vindex/internal/wire"
 	"k8s.io/klog/v2"
@@ -61,17 +65,17 @@ func run(ctx context.Context, args []string, onInit func(*auditor.Verifier)) (re
 	inputLogType := fs.String("input_log_type", "auto", "Input Log layout type: 'auto', 'tessera', or 'static-ct'.")
 	fromFlag := fs.Uint64("from", 0, "Expected starting Input Log leaf index (from) in Output Log leaves.")
 
-	dbPath := fs.String("db_path", "", "Directory path for Pebble KV store (required).")
-	mptDir := fs.String("mpt_dir", "", "Directory path for MPT persistence files (required).")
-	tileCacheDir := fs.String("tile_cache_dir", "", "Directory path for local Input Log bundle cache.")
+	dbPath := fs.String("db_path", "", "Directory path for Pebble auditor store (required; ':memory:' for ephemeral one-shots).")
+	tileCacheDir := fs.String("tile_cache_dir", "", "Directory path for local Input Log bundle cache (ignored in default compact-range bundle-only mode).")
 
 	wasmPath := fs.String("wasm_path", "", "Path to compiled MapFn WASM binary (required).")
-	wasmWorkers := fs.Int("wasm_workers", 0, "Number of concurrent WASM worker instances (0 = auto).")
+	wasmWorkers := fs.Int("wasm_workers", 0, "Number of concurrent WASM worker instances (0 = auto, capped at 16).")
 	fetchWorkers := fs.Int("fetch_workers", 0, "Number of concurrent tile fetch workers (0 = auto).")
 	commitBatchSize := fs.Uint64("commit_batch_size", 0, "Number of leaves accumulated per batch commit (0 = default 16384).")
 	pollInterval := fs.Duration("poll_interval", 0, "Polling interval for new Output Log checkpoints (0 = default 10s).")
-	dbCacheSizeMB := fs.Int("db_cache_size_mb", 0, "Pebble block cache size in megabytes (0 = default 256).")
+	dbCacheSizeMB := fs.Int("db_cache_size_mb", 0, "Pebble block cache size in megabytes (0 = default 64).")
 	dbMaxOpenFiles := fs.Int("db_max_open_files", 0, "Maximum open files for Pebble DB (0 = auto).")
+	maxBucketKeys := fs.Int("max_bucket_keys", 0, "Maximum keys per adaptive top-of-tree MPT bucket before splitting (0 = default 512).")
 
 	metricsAddr := fs.String("metrics_addr", "127.0.0.1:9090", "Internal operational listener address for /metrics, /healthz, /readyz, and pprof.")
 	oneShot := fs.Bool("oneshot", false, "Run verification once against log tip and exit.")
@@ -103,10 +107,6 @@ func run(ctx context.Context, args []string, onInit func(*auditor.Verifier)) (re
 	cleanDBPath := strings.TrimSpace(*dbPath)
 	if cleanDBPath == "" {
 		return errors.New("--db_path flag is required")
-	}
-	cleanMPTDir := strings.TrimSpace(*mptDir)
-	if cleanMPTDir == "" {
-		return errors.New("--mpt_dir flag is required")
 	}
 	cleanWASMPath := strings.TrimSpace(*wasmPath)
 	if cleanWASMPath == "" {
@@ -149,7 +149,11 @@ func run(ctx context.Context, args []string, onInit func(*auditor.Verifier)) (re
 	if err != nil {
 		return fmt.Errorf("failed to read WASM binary %q: %w", cleanWASMPath, err)
 	}
-	wasmHost, err := wasmhost.NewWASMHost(ctx, wasmBytes, *wasmWorkers)
+	effWASMWorkers := *wasmWorkers
+	if effWASMWorkers <= 0 {
+		effWASMWorkers = min(runtime.NumCPU(), 16)
+	}
+	wasmHost, err := wasmhost.NewWASMHost(ctx, wasmBytes, effWASMWorkers)
 	if err != nil {
 		return fmt.Errorf("failed to initialize WASM host from %q: %w", cleanWASMPath, err)
 	}
@@ -171,12 +175,12 @@ func run(ctx context.Context, args []string, onInit func(*auditor.Verifier)) (re
 		DBPath:          cleanDBPath,
 		DBCacheSizeMB:   *dbCacheSizeMB,
 		DBMaxOpenFiles:  *dbMaxOpenFiles,
-		MPTDir:          cleanMPTDir,
+		MaxBucketKeys:   *maxBucketKeys,
 		TileCacheDir:    strings.TrimSpace(*tileCacheDir),
 		MetricsAddr:     effMetricsAddr,
 		PollInterval:    *pollInterval,
 		CommitBatchSize: *commitBatchSize,
-		WASMWorkers:     *wasmWorkers,
+		WASMWorkers:     effWASMWorkers,
 		FetchWorkers:    *fetchWorkers,
 	})
 	if err != nil {
@@ -191,6 +195,29 @@ func run(ctx context.Context, args []string, onInit func(*auditor.Verifier)) (re
 	}
 
 	if *oneShot {
+		if effMetricsAddr != "" {
+			ln, err := net.Listen("tcp", effMetricsAddr)
+			if err != nil {
+				return fmt.Errorf("auditor admin listener failed on %s: %w", effMetricsAddr, err)
+			}
+			srv := server.NewHTTPServer(ln.Addr().String(), v.AdminHandler())
+			serveDone := make(chan struct{})
+			go func() {
+				defer close(serveDone)
+				if sErr := srv.Serve(ln); sErr != nil && !errors.Is(sErr, http.ErrServerClosed) {
+					klog.Warningf("Oneshot admin server stopped with error: %v", sErr)
+				}
+			}()
+			defer func() {
+				shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				if sErr := srv.Shutdown(shutdownCtx); sErr != nil {
+					_ = srv.Close()
+				}
+				<-serveDone
+			}()
+			klog.Infof("Serving oneshot metrics/pprof at http://%s/debug/pprof/", ln.Addr().String())
+		}
 		klog.Info("Running oneshot verification...")
 		if err := v.VerifyOnce(ctx); err != nil {
 			return fmt.Errorf("oneshot verification failed: %w", err)

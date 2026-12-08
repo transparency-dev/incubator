@@ -30,6 +30,18 @@ import (
 	"github.com/transparency-dev/tessera/api/layout"
 )
 
+// BundleMapError attributes a mapping failure to a specific 256-leaf entry bundle index.
+type BundleMapError struct {
+	BundleIdx uint64
+	Err       error
+}
+
+func (e *BundleMapError) Error() string {
+	return fmt.Sprintf("mapper failed on bundle %d: %v", e.BundleIdx, e.Err)
+}
+
+func (e *BundleMapError) Unwrap() error { return e.Err }
+
 // IngestionPipeline manages the 3-stage asynchronous leaf fetch, parallel mapping, and resequencing pipeline.
 type IngestionPipeline struct {
 	fetcher           TileFetcher
@@ -396,7 +408,7 @@ func (p *IngestionPipeline) StreamBatches(ctx context.Context, fromLeafIdx, targ
 					if bundleCancel != nil && bundleCtx.Err() == context.DeadlineExceeded && pipeCtx.Err() == nil {
 						mapErr = fmt.Errorf("mapper timed out on bundle %d: %w", bundle.BundleIdx, context.DeadlineExceeded)
 					} else {
-						mapErr = fmt.Errorf("mapper failed on bundle %d: %w", bundle.BundleIdx, err)
+						mapErr = &BundleMapError{BundleIdx: bundle.BundleIdx, Err: err}
 					}
 				} else if len(bundleResults) != len(subLeaves) {
 					metrics.MapErrorsTotal.WithLabelValues("HALT").Inc()

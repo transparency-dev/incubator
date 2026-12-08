@@ -89,7 +89,6 @@ func (c *verifierTestCluster) newVerifierConfig(t *testing.T, wasmHost *vindex.W
 		OutputLogPolicy: outPolicy,
 		WASMHost:        wasmHost,
 		DBPath:          filepath.Join(tmpDir, "verifier_db"),
-		MPTDir:          testMPTDir(tmpDir, "verifier_mpt"),
 		PollInterval:    50 * time.Millisecond,
 	}
 }

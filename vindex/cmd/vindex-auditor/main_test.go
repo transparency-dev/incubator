@@ -74,7 +74,6 @@ func TestVindexAuditor_FlagValidation(t *testing.T) {
 			"--output_log_url=http://127.0.0.1:1/out",
 			"--input_log_url=http://127.0.0.1:1/in",
 			"--db_path=" + filepath.Join(tmpDir, "db"),
-			"--mpt_dir=:memory:",
 			"--wasm_path=" + filepath.Join(tmpDir, "dummy.wasm"),
 		}, extra...)
 	}
@@ -101,32 +100,27 @@ func TestVindexAuditor_FlagValidation(t *testing.T) {
 		},
 		{
 			name:    "missing output_log_url",
-			args:    []string{"--input_log_url=http://x", "--db_path=a", "--mpt_dir=b", "--wasm_path=c"},
+			args:    []string{"--input_log_url=http://x", "--db_path=a", "--wasm_path=c"},
 			wantSub: "--output_log_url flag is required",
 		},
 		{
 			name:    "bare path output_log_url rejected",
-			args:    []string{"--output_log_url=/var/log/out", "--input_log_url=http://x", "--db_path=a", "--mpt_dir=b", "--wasm_path=c"},
+			args:    []string{"--output_log_url=/var/log/out", "--input_log_url=http://x", "--db_path=a", "--wasm_path=c"},
 			wantSub: "scheme must be http, https, or file",
 		},
 		{
 			name:    "missing input_log_url",
-			args:    []string{"--output_log_url=http://x", "--db_path=a", "--mpt_dir=b", "--wasm_path=c"},
+			args:    []string{"--output_log_url=http://x", "--db_path=a", "--wasm_path=c"},
 			wantSub: "--input_log_url flag is required",
 		},
 		{
 			name:    "missing db_path",
-			args:    []string{"--output_log_url=http://x", "--input_log_url=http://y", "--mpt_dir=b", "--wasm_path=c"},
+			args:    []string{"--output_log_url=http://x", "--input_log_url=http://y", "--wasm_path=c"},
 			wantSub: "--db_path flag is required",
 		},
 		{
-			name:    "missing mpt_dir",
-			args:    []string{"--output_log_url=http://x", "--input_log_url=http://y", "--db_path=a", "--wasm_path=c"},
-			wantSub: "--mpt_dir flag is required",
-		},
-		{
 			name:    "missing wasm_path",
-			args:    []string{"--output_log_url=http://x", "--input_log_url=http://y", "--db_path=a", "--mpt_dir=b"},
+			args:    []string{"--output_log_url=http://x", "--input_log_url=http://y", "--db_path=a"},
 			wantSub: "--wasm_path flag is required",
 		},
 		{
@@ -251,7 +245,6 @@ func TestVindexAuditor_OneshotRestartCancelTamperAndDaemon(t *testing.T) {
 		"--input_log_url=" + inSrv.URL,
 		"--input_log_pubkey=" + inVKey,
 		"--db_path=" + audDB,
-		"--mpt_dir=:memory:",
 		"--wasm_path=" + wasmFile,
 	}
 
@@ -282,6 +275,20 @@ func TestVindexAuditor_OneshotRestartCancelTamperAndDaemon(t *testing.T) {
 	cancelNow()
 	if err := run(canceledCtx, append(baseArgs, "--oneshot"), nil); err == nil || errors.Is(err, context.Canceled) {
 		t.Fatalf("expected interrupted --oneshot to return non-Canceled error, got: %v", err)
+	}
+
+	// 3b. Oneshot with explicit --metrics_addr binds and cleanly shuts down the admin server.
+	if err := run(ctx, []string{
+		"--output_log_url=" + outSrv.URL,
+		"--output_log_pubkey=" + outVKey,
+		"--input_log_url=" + inSrv.URL,
+		"--input_log_pubkey=" + inVKey,
+		"--db_path=:memory:",
+		"--wasm_path=" + wasmFile,
+		"--metrics_addr=127.0.0.1:0",
+		"--oneshot",
+	}, nil); err != nil {
+		t.Fatalf("oneshot with --metrics_addr failed: %v", err)
 	}
 
 	// 4. Oneshot against tampered Output Log root fails with auditor.ErrRootMismatch.
@@ -315,7 +322,6 @@ func TestVindexAuditor_OneshotRestartCancelTamperAndDaemon(t *testing.T) {
 		"--input_log_url=" + inSrv.URL,
 		"--input_log_pubkey=" + inVKey,
 		"--db_path=" + filepath.Join(tmpDir, "adv_db"),
-		"--mpt_dir=:memory:",
 		"--wasm_path=" + wasmFile,
 		"--oneshot",
 	}, nil)
@@ -335,7 +341,6 @@ func TestVindexAuditor_OneshotRestartCancelTamperAndDaemon(t *testing.T) {
 			"--input_log_url=" + inSrv.URL,
 			"--input_log_pubkey=" + inVKey,
 			"--db_path=" + filepath.Join(tmpDir, "daemon_db"),
-			"--mpt_dir=:memory:",
 			"--wasm_path=" + wasmFile,
 			"--metrics_addr=127.0.0.1:0",
 			"--poll_interval=50ms",
