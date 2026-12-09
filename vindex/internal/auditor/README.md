@@ -52,7 +52,7 @@ On each incremental Output Log leaf `i`:
 
 When leaf `0` spans a large range (`> CoarseCheckpointInterval`, e.g. 73M SumDB entries):
 1. **Phase 1 (Ingest)**: Stream all Input Log entries into Pebble (`'k' || canonicalKey -> compactRange + mptLeafHash`) with **zero MPT work** during ingestion.
-2. **Phase 2 (Single-Pass `treehash`)**: Perform one sequential Pebble scan over `'k'`, computing `mpt_root` via stack-based `treehash` while constructing the adaptive top-of-tree bucket descriptors in the same pass.
+2. **Phase 2 (Adaptive Parallel `treehash`)**: Partition `'k'` into balanced bit-prefix shards via Pebble's `EstimateDiskUsage` and `splitBit`, then scan shards concurrently across up to 16 workers over a single Pebble snapshot—computing `mpt_root` via stack-based `treehash` while constructing the adaptive top-of-tree bucket descriptors in the same pass.
 
 ### 1.4 Running Input Log Compact Range (Pruned-Log Ready)
 

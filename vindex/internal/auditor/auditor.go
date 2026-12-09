@@ -1449,7 +1449,7 @@ func (v *Verifier) verifyGenesisBackfillLeaf(
 		}
 	}
 
-	// Phase 2: Single sequential Pebble scan building top-of-tree buckets and exact mpt_root.
+	// Phase 2: Adaptive parallel Pebble scan building top-of-tree buckets and exact mpt_root.
 	phase2Start := time.Now()
 	localMPTRoot, newRoot, leaves, err := v.store.RebuildTopTreeFromDB(ctx)
 	if err != nil {
