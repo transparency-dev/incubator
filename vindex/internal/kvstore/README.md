@@ -79,6 +79,11 @@ Once the HTTP layer establishes `before <= Serving_CP.InputSize`, point lookups 
 - **Rejection**: Concurrent Pebble iterators suffered lock contention and cache thrashing (~14% speedup on 4 workers, degrading beyond 8 workers) while competing with background LSM compactions.
 - **Chosen Design**: Parallel key-partitioned Value Log hashing in pure memory followed by a single sequential atomic Pebble batch commit.
 
+### 2.4 Canonical Key Pre-Image Table vs. Hash-Only Chunk Keyspace (Deferred)
+- **Proposed**: Storing a write-once `'k' + SHA-256(key) -> canonical_key` table alongside `'c'` chunks so the MPT can be rebuilt locally from Pebble alone via a sequential merge join (see [Canonical Key Pre-Image Table Proposal](../../docs/proposals/kvstore-key-preimages.md)).
+- **Rejection (Deferred)**: Under the shared-failure-domain deployment model, the MPT persists alongside Pebble and small unclean-crash deltas replay from the local bundle cache, avoiding multi-gigabyte disk overhead (~11-19 GB compressed on 200M-300M-key logs) and leveled LSM compaction write amplification across random hash keys. Reconsider this choice and pull [kvstore-key-preimages.md](../../docs/proposals/kvstore-key-preimages.md) back out of storage (alongside direct raw-key chunking) if local Pebble-to-MPT rebuilds become important (such as breaking MPT on-disk format migrations or ephemeral/zonal MPT disks).
+- **Chosen Design**: Hash-only `'c'` chunk keyspace, relying on local bundle replay for MPT recovery.
+
 ---
 
 ## 3. Verification Gate
