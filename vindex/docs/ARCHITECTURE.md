@@ -175,3 +175,9 @@ VIndex separates lightweight client query checks from full-log construction veri
 
 - **Proposed**: Storing value-log chunks in an external distributed database (such as Spanner, Bigtable, or Cassandra).
 - **Why Rejected**: The in-memory MPT already anchors each indexer to a single host; adding network RPC hops to storage degrades bulk ingestion throughput without providing multi-node MPT consensus. High availability is achieved by running independent VIndex instances over the shared Input Log.
+
+### 7.5 Canonical Key Pre-Image Table in KV Storage (Deferred)
+
+- **Proposed**: Maintaining a separate write-once hash-to-canonical-key pre-image table in the KV store so the MPT can be rebuilt locally via a sequential KV scan without Input Log fetches or WebAssembly execution (see [Proposal: Canonical Key Pre-Image Table in KV Storage](./proposals/kvstore-key-preimages.md)).
+- **Why Deferred**: Earlier designs keyed both KV storage and the map by `SHA-256(key)`, which allowed map rebuilds directly from KV storage; moving the MPT to un-hashed canonical keys for native prefix proofs broke that property. Under the current shared-failure-domain deployment model, the MPT persists alongside KV storage and small crash deltas replay from the local bundle cache, so paying multi-gigabyte KV disk overhead (up to ~11-19 GB compressed on 200M-300M-key logs) plus leveled LSM write amplification for pre-images is unnecessary today.
+- **When to Reconsider**: Pull [kvstore-key-preimages.md](./proposals/kvstore-key-preimages.md) back out of storage and reconsider this choice (alongside direct raw-key chunk layouts as proven in the independent auditor) if rebuilding the MPT locally from KV storage becomes a priority (for example, breaking on-disk MPT format migrations, running the MPT on ephemeral or zonal NVMe separately from durable KV and Output Log storage, or offline KV inspection tooling).
