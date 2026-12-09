@@ -24,6 +24,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math/big"
@@ -71,6 +72,78 @@ func TestCLI_TestCmd(t *testing.T) {
 	err = run(ctx, []string{"test", "--wasm=" + wasmPath, "--input_file=" + inFile})
 	if err != nil {
 		t.Fatalf("test input_file command failed: %v", err)
+	}
+}
+
+func TestCLI_TestCmd_StderrDiagnostics(t *testing.T) {
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	wasmPath := filepath.Join(tmpDir, "test.wasm")
+	if err := os.WriteFile(wasmPath, wasmtest.Bytes(), 0o644); err != nil {
+		t.Fatalf("failed to write wasm file: %v", err)
+	}
+
+	// 1. Plain mode with default --bundle_size=256 deduplicates stderr to a single-leaf run.
+	inFile := filepath.Join(tmpDir, "diag.bin")
+	if err := os.WriteFile(inFile, []byte("\x04skipped bad field\x04kept_key"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	var errBytes []byte
+	var runErr error
+	func() {
+		origStderr := os.Stderr
+		rErr, wErr, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe: %v", err)
+		}
+		defer func() { os.Stderr = origStderr }()
+		os.Stderr = wErr
+		runErr = run(ctx, []string{"test", "--wasm=" + wasmPath, "--input_file=" + inFile})
+		_ = wErr.Close()
+		errBytes, _ = io.ReadAll(rErr)
+		_ = rErr.Close()
+	}()
+	if runErr != nil {
+		t.Fatalf("test plain stderr command failed: %v", runErr)
+	}
+	if !strings.Contains(string(errBytes), `Guest stderr: "leaf[0]: skipped bad field"`) || strings.Contains(string(errBytes), "[truncated]") {
+		t.Fatalf("plain mode stderr = %q, want single-leaf non-truncated Guest stderr line", string(errBytes))
+	}
+
+	// 2. JSON mode exposes stderr and stderr_truncated fields.
+	floodFile := filepath.Join(tmpDir, "flood.bin")
+	if err := os.WriteFile(floodFile, []byte("\x05"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	var outBytes []byte
+	func() {
+		origStdout := os.Stdout
+		rOut, wOut, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe: %v", err)
+		}
+		defer func() { os.Stdout = origStdout }()
+		os.Stdout = wOut
+		runErr = run(ctx, []string{"test", "--wasm=" + wasmPath, "--input_file=" + floodFile, "--format=json"})
+		_ = wOut.Close()
+		outBytes, _ = io.ReadAll(rOut)
+		_ = rOut.Close()
+	}()
+	if runErr != nil {
+		t.Fatalf("test json stderr command failed: %v", runErr)
+	}
+
+	var parsed testJSONOutput
+	if err := json.Unmarshal(outBytes, &parsed); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v\nraw:\n%s", err, string(outBytes))
+	}
+	if !parsed.StderrTruncated || len(parsed.Stderr) == 0 {
+		t.Fatalf("JSON output = %+v, want non-empty truncated stderr", parsed)
+	}
+	if parsed.Total != 1 || parsed.Entries[0].Key != "after_flood" {
+		t.Fatalf("unexpected JSON entries: %+v", parsed)
 	}
 }
 

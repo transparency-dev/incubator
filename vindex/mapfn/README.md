@@ -33,11 +33,14 @@ Go plugin authors implement a streaming `emit` callback and register it in `init
 type EmitMapFunc func(entry []byte, emit func(key []byte))
 
 func RegisterEmit(fn EmitMapFunc)
+func LeafOffset() int
+func Log(msg string)
 ```
 
 - **Build & Reactor Initialization**: Go guest plugins compile as WASI reactors (`GOOS=wasip1 GOARCH=wasm -buildmode=c-shared`, ~1.9 to 2.5 MB with the standard Go runtime or ~200 KB with TinyGo). Go 1.24+ ignores `//go:wasmexport` directives on non-WASM targets so native `go test` runs cleanly on host OSes without build tags. On startup, `internal/wasmhost` instantiates the module without running `_start` / `main()` and invokes `_initialize` if exported so both WASI reactors and `wasm32-unknown-unknown` guests initialize deterministically.
 - **Canonical Key Validation & Fatal `HALT`**: Every emitted `key` MUST be a valid canonical key (`1..1024` printable ASCII bytes in `0x21..0x7E`, containing no `NUL` or whitespace bytes; see [`../docs/tlog-vindex.md`](../docs/tlog-vindex.md#canonical-keys) and [`../docs/APPLICATIONS.md`](../docs/APPLICATIONS.md)). Guest mappers must skip malformed or unindexable fields before calling `emit`: if the guest traps, overflows its linear memory slabs, or emits an invalid canonical key (`len == 0`, `len > 1024`, or any byte outside `0x21..0x7E`), `internal/wasmhost` returns a fatal validation error that immediately **`HALT`s** the indexer or auditor rather than silently dropping the key.
 - **Zero-Allocation Streaming**: Each `emit(key)` call writes the length-prefixed canonical key directly into the pre-allocated output slab in-place, avoiding intermediate `[]string` or `[][]byte` slice allocations inside the guest.
+- **Skip Diagnostics & Bounded Guest `stderr`**: Guests can report skipped entries or fields by writing to WASI `stderr` (directly via `os.Stderr` or via `sdk.Log`, which prefixes messages with `leaf[i]`, the 0-based offset within the current `map_bundle` slice from `sdk.LeafOffset`). Because live tailing and suffix indices (`from % 256 != 0`) may pass partial bundle sub-slices starting at `startIdx`, `sdk.LeafOffset()` is strictly for diagnostics (`globalLeafIdx = startIdx + i`) and **MUST NOT** influence emitted keys. The host captures up to 4 KiB of guest `stderr` per `map_bundle` call while always returning full write counts to the guest so capture caps never affect guest control flow or determinism. Captured text is quoted/escaped (neutralizing untrusted control characters), rate-limited at the ingestion pipeline, logged alongside the bundle index and leaf range `[start, end)`, included in fatal trap/overflow/malformed-output errors (surfacing Go panics), and exposed in `vindex-wasm test`. Both `vindexd` and `vindex-auditor` also export `vindex_leaves_without_keys_total` and `vindex_map_stderr_bundles_total` Prometheus counters (with bounded verbose leaf-index sampling at `-v=2`).
 
 ### 1.3 Language-Agnostic Slab ABI (`input_buffer` & `map_bundle`)
 
@@ -70,7 +73,7 @@ func map_bundle(inputPtr uint32, inputLen uint32) uint64
 
 `vindex/cmd/vindex-wasm` allows plugin authors to inspect, test, and benchmark `.wasm` modules before deployment:
 - **`vindex-wasm inspect`**: Instantiates the module via `internal/wasmhost`, validates `input_buffer` / `map_bundle` exports and memory bounds, and prints the 32-byte `.wasm` SHA-256 digest in base64 and hex for operator and auditor pinning.
-- **`vindex-wasm test`**: Runs the module against literal entry strings or binary entry files, validates canonical key bounds (`1..1024` bytes in `0x21..0x7E`), and prints extracted keys in plain text or JSON.
+- **`vindex-wasm test`**: Runs the module against literal entry strings or binary entry files, validates canonical key bounds (`1..1024` bytes in `0x21..0x7E`), prints extracted keys in plain text or JSON, and surfaces captured guest `stderr` diagnostics (to `stderr` in plain mode, or via `stderr` / `stderr_truncated` fields in JSON mode).
 - **`vindex-wasm bench`**: Benchmarks single-worker and multi-bundle mapping throughput (`entries/sec`) and per-bundle latency over repeated 256-entry bundles.
 
 ```bash

@@ -63,6 +63,16 @@ var (
 		Help: "Cumulative number of search key entries produced by the MapFn.",
 	})
 
+	LeavesWithoutKeysTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "vindex_leaves_without_keys_total",
+		Help: "Cumulative number of input log leaves for which the MapFn emitted zero keys.",
+	})
+
+	MapStderrBundlesTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "vindex_map_stderr_bundles_total",
+		Help: "Cumulative number of mapped leaf bundles during which the MapFn wrote diagnostic output to stderr.",
+	})
+
 	// Pipeline Health & Subsystem Metrics
 	InputFetchErrorsTotal = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "vindex_input_fetch_errors_total",
