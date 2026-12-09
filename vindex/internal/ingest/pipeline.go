@@ -28,15 +28,92 @@ import (
 	"github.com/transparency-dev/incubator/vindex/internal/metrics"
 	"github.com/transparency-dev/incubator/vindex/internal/wasmhost"
 	"github.com/transparency-dev/tessera/api/layout"
+	"k8s.io/klog/v2"
 )
 
-// BundleMapError attributes a mapping failure to a specific 256-leaf entry bundle index.
+const (
+	defaultStderrLogBurst    = 10
+	defaultStderrLogInterval = time.Second
+	maxWarningStderrBytes    = 512
+	maxZeroKeySampleIndices  = 8
+)
+
+// stderrLogLimiter enforces a token-bucket rate limit on host warnings emitted
+// from guest stderr across all concurrent mapping workers, tracking suppressed
+// messages so the next allowed warning reports how many were dropped.
+type stderrLogLimiter struct {
+	mu         sync.Mutex
+	burst      int
+	interval   time.Duration
+	tokens     int
+	lastRefill time.Time
+	suppressed uint64
+	now        func() time.Time
+}
+
+func (l *stderrLogLimiter) allow() (allowed bool, suppressed uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	nowFn := l.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+
+	burst := l.burst
+	if burst <= 0 {
+		burst = defaultStderrLogBurst
+	}
+	interval := l.interval
+	if interval <= 0 {
+		interval = defaultStderrLogInterval
+	}
+
+	if l.lastRefill.IsZero() {
+		l.tokens = burst
+		l.lastRefill = now
+	} else if elapsed := now.Sub(l.lastRefill); elapsed < 0 {
+		l.lastRefill = now
+	} else if elapsed >= interval {
+		if elapsed/interval >= time.Duration(burst) {
+			l.tokens = burst
+			l.lastRefill = now
+		} else {
+			refill := int(elapsed / interval)
+			if l.tokens+refill >= burst {
+				l.tokens = burst
+				l.lastRefill = now
+			} else {
+				l.tokens += refill
+				l.lastRefill = l.lastRefill.Add(time.Duration(refill) * interval)
+			}
+		}
+	}
+
+	if l.tokens > 0 {
+		l.tokens--
+		suppressed = l.suppressed
+		l.suppressed = 0
+		return true, suppressed
+	}
+	l.suppressed++
+	return false, 0
+}
+
+// BundleMapError attributes a mapping failure to a specific 256-leaf entry bundle index
+// and optional leaf slice [StartLeafIdx, EndLeafIdx).
 type BundleMapError struct {
-	BundleIdx uint64
-	Err       error
+	BundleIdx    uint64
+	StartLeafIdx uint64
+	EndLeafIdx   uint64
+	Err          error
 }
 
 func (e *BundleMapError) Error() string {
+	if e.EndLeafIdx > e.StartLeafIdx {
+		return fmt.Sprintf("mapper failed on bundle %d (leaves [%d, %d)): %v", e.BundleIdx, e.StartLeafIdx, e.EndLeafIdx, e.Err)
+	}
 	return fmt.Sprintf("mapper failed on bundle %d: %v", e.BundleIdx, e.Err)
 }
 
@@ -54,6 +131,8 @@ type IngestionPipeline struct {
 	bundleTimeout     time.Duration
 	chanCap           int
 	computeLeafHashes bool
+	stderrLimiter     stderrLogLimiter
+	stderrLogf        func(format string, args ...any)
 }
 
 // DefaultPipelineChannelCapacity calculates the recommended buffer capacity for ingestion channels.
@@ -399,24 +478,54 @@ func (p *IngestionPipeline) StreamBatches(ctx context.Context, fromLeafIdx, targ
 				keyIndices := make(map[string][]uint64, len(subLeaves))
 				var mapErr error
 				var numLeavesMapped int
+				var numLeavesWithoutKeys int
 				var totalKeysGenerated int
+				var zeroKeySample [maxZeroKeySampleIndices]uint64
 				startMapBundle := time.Now()
 
 				bundleResults, err := runner.MapBundle(bundleCtx, subLeaves)
+				stderrMsg, stderrTruncated := runner.LastStderr()
+				if stderrMsg != "" {
+					metrics.MapStderrBundlesTotal.Inc()
+				}
 				if err != nil {
 					metrics.MapErrorsTotal.WithLabelValues("HALT").Inc()
 					if bundleCancel != nil && bundleCtx.Err() == context.DeadlineExceeded && pipeCtx.Err() == nil {
-						mapErr = fmt.Errorf("mapper timed out on bundle %d: %w", bundle.BundleIdx, context.DeadlineExceeded)
+						if stderrMsg != "" {
+							mapErr = fmt.Errorf("mapper timed out on bundle %d (leaves [%d, %d)): %w (guest stderr: %s)",
+								bundle.BundleIdx, startIdx, endIdx, context.DeadlineExceeded, wasmhost.FormatStderr(stderrMsg, stderrTruncated))
+						} else {
+							mapErr = fmt.Errorf("mapper timed out on bundle %d (leaves [%d, %d)): %w",
+								bundle.BundleIdx, startIdx, endIdx, context.DeadlineExceeded)
+						}
 					} else {
-						mapErr = &BundleMapError{BundleIdx: bundle.BundleIdx, Err: err}
+						mapErr = &BundleMapError{
+							BundleIdx:    bundle.BundleIdx,
+							StartLeafIdx: startIdx,
+							EndLeafIdx:   endIdx,
+							Err:          err,
+						}
 					}
 				} else if len(bundleResults) != len(subLeaves) {
 					metrics.MapErrorsTotal.WithLabelValues("HALT").Inc()
-					mapErr = fmt.Errorf("mapper returned %d leaf results on bundle %d, want %d", len(bundleResults), bundle.BundleIdx, len(subLeaves))
+					if stderrMsg != "" {
+						mapErr = fmt.Errorf("mapper returned %d leaf results on bundle %d (leaves [%d, %d)), want %d (guest stderr: %s)",
+							len(bundleResults), bundle.BundleIdx, startIdx, endIdx, len(subLeaves), wasmhost.FormatStderr(stderrMsg, stderrTruncated))
+					} else {
+						mapErr = fmt.Errorf("mapper returned %d leaf results on bundle %d (leaves [%d, %d)), want %d",
+							len(bundleResults), bundle.BundleIdx, startIdx, endIdx, len(subLeaves))
+					}
 				} else {
 					for offset, entries := range bundleResults {
 						leafIdx := startIdx + uint64(offset)
 						numLeavesMapped++
+						if len(entries) == 0 {
+							if numLeavesWithoutKeys < len(zeroKeySample) {
+								zeroKeySample[numLeavesWithoutKeys] = leafIdx
+							}
+							numLeavesWithoutKeys++
+							continue
+						}
 						totalKeysGenerated += len(entries)
 
 						for _, e := range entries {
@@ -438,8 +547,37 @@ func (p *IngestionPipeline) StreamBatches(ctx context.Context, fromLeafIdx, targ
 					return
 				}
 
+				if stderrMsg != "" {
+					if allowed, suppressed := p.stderrLimiter.allow(); allowed {
+						logf := p.stderrLogf
+						if logf == nil {
+							logf = klog.Warningf
+						}
+						formatted := wasmhost.FormatStderrCapped(stderrMsg, stderrTruncated, maxWarningStderrBytes)
+						authTag := ""
+						if bundle.unauthenticated {
+							authTag = "; unauthenticated=true"
+						}
+						if suppressed > 0 {
+							logf("MapFn stderr on bundle %d (leaves [%d, %d); leaf[i] is relative to %d%s): %s (suppressed %d earlier stderr bundle logs)",
+								bundle.BundleIdx, startIdx, endIdx, startIdx, authTag, formatted, suppressed)
+						} else {
+							logf("MapFn stderr on bundle %d (leaves [%d, %d); leaf[i] is relative to %d%s): %s",
+								bundle.BundleIdx, startIdx, endIdx, startIdx, authTag, formatted)
+						}
+					}
+				}
+
 				metrics.LeavesMappedTotal.Add(float64(numLeavesMapped))
 				metrics.KeysMappedTotal.Add(float64(totalKeysGenerated))
+				if numLeavesWithoutKeys > 0 {
+					metrics.LeavesWithoutKeysTotal.Add(float64(numLeavesWithoutKeys))
+					if klog.V(2).Enabled() {
+						sample := zeroKeySample[:min(numLeavesWithoutKeys, len(zeroKeySample))]
+						klog.V(2).Infof("MapFn emitted 0 keys for %d/%d leaves in bundle %d (leaves [%d, %d), sample leaf indices: %v)",
+							numLeavesWithoutKeys, numLeavesMapped, bundle.BundleIdx, startIdx, endIdx, sample)
+					}
+				}
 
 				batch := &MappedBatch{
 					BundleIdx:    bundle.BundleIdx,
