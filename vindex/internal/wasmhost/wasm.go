@@ -27,6 +27,8 @@ import (
 	"io"
 	"runtime"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/tetratelabs/wazero"
@@ -38,6 +40,9 @@ import (
 const (
 	// DefaultBundleSize is the default number of leaves per bundle execution.
 	DefaultBundleSize uint64 = 256
+
+	// defaultMaxStderrBytes caps captured guest stderr per map_bundle invocation.
+	defaultMaxStderrBytes = 4096
 )
 
 var (
@@ -82,12 +87,76 @@ func (zeroReader) Read(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// boundedStderr captures up to limit bytes of guest stderr output while always
+// reporting full writes back to WASI so guest behavior and determinism never
+// depend on the host capture cap.
+type boundedStderr struct {
+	buf       []byte
+	limit     int
+	truncated bool
+}
+
+func (b *boundedStderr) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if b.limit <= 0 {
+		b.truncated = true
+		return len(p), nil
+	}
+	rem := b.limit - len(b.buf)
+	if rem > 0 {
+		if b.buf == nil {
+			initCap := min(b.limit, max(256, len(p)))
+			b.buf = make([]byte, 0, initCap)
+		}
+		if len(p) <= rem {
+			b.buf = append(b.buf, p...)
+		} else {
+			b.buf = append(b.buf, p[:rem]...)
+			b.truncated = true
+		}
+	} else {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+func (b *boundedStderr) Reset() {
+	b.buf = b.buf[:0]
+	b.truncated = false
+}
+
+func (b *boundedStderr) Snapshot() (string, bool) {
+	if len(b.buf) == 0 {
+		return "", b.truncated
+	}
+	return string(b.buf), b.truncated
+}
+
+// FormatStderr safely quotes untrusted guest stderr bytes for single-line host
+// logs and error messages, escaping control characters and ANSI sequences.
+func FormatStderr(raw string, truncated bool) string {
+	trimmed := strings.TrimRight(raw, "\r\n")
+	if trimmed == "" {
+		trimmed = raw
+	}
+	out := strconv.Quote(trimmed)
+	if truncated {
+		return out + " [truncated]"
+	}
+	return out
+}
+
 type wasmInstance struct {
 	// Required for correctness: module instance and exported guest bindings.
 	mod         api.Module
 	mapBundleFn api.Function
 	mem         api.Memory
 	staticInPtr uint32
+
+	// Bounded per-invocation guest stderr capture (allocated lazily on first write).
+	stderr boundedStderr
 
 	// Performance optimizations (NOT functional requirements):
 	// Reusable per-instance buffers to eliminate heap allocation churn during bundle processing.
@@ -166,11 +235,14 @@ func NewWASMHost(ctx context.Context, wasmBytes []byte, poolSize int) (*WASMHost
 }
 
 func (h *WASMHost) instantiateInstance(ctx context.Context) (*wasmInstance, error) {
+	inst := &wasmInstance{
+		stderr: boundedStderr{limit: defaultMaxStderrBytes},
+	}
 	wasiConfig := wazero.NewModuleConfig().
 		WithName("").
 		WithStartFunctions("_initialize").
 		WithStdout(io.Discard).
-		WithStderr(io.Discard).
+		WithStderr(&inst.stderr).
 		WithStdin(bytes.NewReader(nil)).
 		WithArgs().
 		WithWalltime(func() (sec int64, nsec int32) { return 1, 0 }, sys.ClockResolution(1)).
@@ -180,6 +252,9 @@ func (h *WASMHost) instantiateInstance(ctx context.Context) (*wasmInstance, erro
 
 	mod, err := getSharedRuntime().InstantiateModule(ctx, h.compiled, wasiConfig)
 	if err != nil {
+		if stderrMsg, truncated := inst.stderr.Snapshot(); stderrMsg != "" {
+			return nil, fmt.Errorf("%w (guest stderr: %s)", err, FormatStderr(stderrMsg, truncated))
+		}
 		return nil, err
 	}
 
@@ -206,6 +281,9 @@ func (h *WASMHost) instantiateInstance(ctx context.Context) (*wasmInstance, erro
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return nil, fmt.Errorf("input_buffer call interrupted: %w", ctx.Err())
 		}
+		if stderrMsg, truncated := inst.stderr.Snapshot(); stderrMsg != "" {
+			return nil, fmt.Errorf("%w: input_buffer call failed: %v (guest stderr: %s)", ErrWasmHalt, err, FormatStderr(stderrMsg, truncated))
+		}
 		return nil, fmt.Errorf("%w: input_buffer call failed: %v", ErrWasmHalt, err)
 	}
 	if len(res) == 0 {
@@ -222,15 +300,16 @@ func (h *WASMHost) instantiateInstance(ctx context.Context) (*wasmInstance, erro
 		return nil, fmt.Errorf("%w: input_buffer (ptr=%d, len=4MB) exceeds guest memory %d", ErrInvalidMemory, staticInPtr, mem.Size())
 	}
 
-	return &wasmInstance{
-		mod:         mod,
-		mapBundleFn: mapBundleFn,
-		mem:         mem,
-		staticInPtr: staticInPtr,
-	}, nil
+	inst.mod = mod
+	inst.mapBundleFn = mapBundleFn
+	inst.mem = mem
+	inst.staticInPtr = staticInPtr
+	inst.stderr.Reset()
+	return inst, nil
 }
 
 func (inst *wasmInstance) executeBundle(ctx context.Context, leaves [][]byte) ([][]MappedEntry, error) {
+	inst.stderr.Reset()
 	n := len(leaves)
 	if n == 0 {
 		return nil, nil
@@ -271,26 +350,37 @@ func (inst *wasmInstance) executeBundle(ctx context.Context, leaves [][]byte) ([
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return nil, fmt.Errorf("map_bundle execution interrupted: %w", ctx.Err())
 		}
-		return nil, fmt.Errorf("%w: map_bundle execution failed: %v", ErrWasmHalt, err)
+		return nil, inst.wrapWithStderr(fmt.Errorf("%w: map_bundle execution failed: %v", ErrWasmHalt, err))
 	}
 	if len(callRes) == 0 {
-		return nil, fmt.Errorf("%w: map_bundle returned no result", ErrMalformedOutput)
+		return nil, inst.wrapWithStderr(fmt.Errorf("%w: map_bundle returned no result", ErrMalformedOutput))
 	}
 
 	packed := callRes[0]
 	outPtr := uint32(packed >> 32)
 	outLen := uint32(packed & 0xFFFFFFFF)
 	if outPtr == 0 || outLen == 0 {
-		return nil, fmt.Errorf("%w: map_bundle returned (ptr=%d, len=%d): output slab overflow or invalid input", ErrWasmHalt, outPtr, outLen)
+		return nil, inst.wrapWithStderr(fmt.Errorf("%w: map_bundle returned (ptr=%d, len=%d): output slab overflow or invalid input", ErrWasmHalt, outPtr, outLen))
 	}
 
 	outBuf, ok := inst.mem.Read(outPtr, outLen)
 	if !ok {
-		return nil, fmt.Errorf("%w: out_ptr=%d out_len=%d exceeds guest memory %d",
-			ErrInvalidMemory, outPtr, outLen, inst.mem.Size())
+		return nil, inst.wrapWithStderr(fmt.Errorf("%w: out_ptr=%d out_len=%d exceeds guest memory %d",
+			ErrInvalidMemory, outPtr, outLen, inst.mem.Size()))
 	}
 
-	return inst.decodeBundleOutput(outBuf, n)
+	res, err := inst.decodeBundleOutput(outBuf, n)
+	if err != nil {
+		return nil, inst.wrapWithStderr(err)
+	}
+	return res, nil
+}
+
+func (inst *wasmInstance) wrapWithStderr(err error) error {
+	if stderrMsg, truncated := inst.stderr.Snapshot(); stderrMsg != "" {
+		return fmt.Errorf("%w (guest stderr: %s)", err, FormatStderr(stderrMsg, truncated))
+	}
+	return err
 }
 
 func decodeBundleOutputInto(resultsBuf [][]MappedEntry, entriesBuf []MappedEntry, outBuf []byte, expectedCount int) ([][]MappedEntry, []MappedEntry, error) {
@@ -510,6 +600,15 @@ func (r *WASMRunner) MapBundle(ctx context.Context, leaves [][]byte) ([][]Mapped
 	return results, nil
 }
 
+// LastStderr returns the bounded guest stderr output captured during the most
+// recent MapBundle call on this runner, along with whether output was truncated.
+func (r *WASMRunner) LastStderr() (string, bool) {
+	if r == nil || r.closed || r.inst == nil {
+		return "", false
+	}
+	return r.inst.stderr.Snapshot()
+}
+
 // Close releases this runner's WASM module instance, returning it to the host pool if healthy.
 func (r *WASMRunner) Close(ctx context.Context) error {
 	if r.closed {
@@ -520,6 +619,7 @@ func (r *WASMRunner) Close(ctx context.Context) error {
 	if r.inst == nil {
 		return nil
 	}
+	r.inst.stderr.Reset()
 
 	if r.hadErr {
 		if r.inst.mod != nil {

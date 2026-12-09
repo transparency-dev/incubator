@@ -15,6 +15,7 @@
 package sdk
 
 import (
+	"bytes"
 	"encoding/binary"
 	"testing"
 )
@@ -210,5 +211,65 @@ func TestExecuteBundle_EmitOverflow(t *testing.T) {
 	outPtr, outLen := executeBundle(ptr, uint32(len(packedInput)))
 	if outPtr != 0 || outLen != 0 {
 		t.Fatalf("expected (0, 0) on overflow, got (%d, %d)", outPtr, outLen)
+	}
+}
+
+func TestLeafOffsetAndLog(t *testing.T) {
+	if got := LeafOffset(); got != -1 {
+		t.Fatalf("LeafOffset() outside executeBundle = %d, want -1", got)
+	}
+
+	var buf bytes.Buffer
+	origWriter := stderrWriter
+	stderrWriter = &buf
+	defer func() { stderrWriter = origWriter }()
+
+	Log("outside bundle")
+	Log("")
+
+	var seenOffsets []int
+	RegisterEmit(func(leaf []byte, emit func(key []byte)) {
+		seenOffsets = append(seenOffsets, LeafOffset())
+		switch string(leaf) {
+		case "skip":
+			Log("skipped malformed entry")
+			return
+		case "trailing_nl":
+			Log("dropped extra key\n")
+		}
+		emit(leaf)
+	})
+
+	leaves := [][]byte{[]byte("ok"), []byte("skip"), []byte("trailing_nl")}
+	packedInput := packBundleInput(leaves)
+	ptr := inputBuffer()
+	copy(getInputSlice(ptr, uint32(len(packedInput))), packedInput)
+
+	outPtr, outLen := executeBundle(ptr, uint32(len(packedInput)))
+	if outPtr == 0 || outLen == 0 {
+		t.Fatalf("executeBundle failed: (%d, %d)", outPtr, outLen)
+	}
+	if got := LeafOffset(); got != -1 {
+		t.Fatalf("LeafOffset() after executeBundle = %d, want -1", got)
+	}
+	if len(seenOffsets) != 3 || seenOffsets[0] != 0 || seenOffsets[1] != 1 || seenOffsets[2] != 2 {
+		t.Fatalf("seenOffsets = %v, want [0 1 2]", seenOffsets)
+	}
+
+	wantLog := "outside bundle\nleaf[1]: skipped malformed entry\nleaf[2]: dropped extra key\n"
+	if got := buf.String(); got != wantLog {
+		t.Fatalf("Log output = %q, want %q", got, wantLog)
+	}
+
+	// Verify panic inside callback still resets LeafOffset() to -1.
+	RegisterEmit(func(_ []byte, _ func(key []byte)) {
+		panic("boom")
+	})
+	func() {
+		defer func() { _ = recover() }()
+		executeBundle(ptr, uint32(len(packedInput)))
+	}()
+	if got := LeafOffset(); got != -1 {
+		t.Fatalf("LeafOffset() after panic = %d, want -1", got)
 	}
 }
