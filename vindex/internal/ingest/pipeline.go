@@ -34,6 +34,7 @@ import (
 const (
 	defaultStderrLogBurst    = 10
 	defaultStderrLogInterval = time.Second
+	maxWarningStderrBytes    = 512
 	maxZeroKeySampleIndices  = 8
 )
 
@@ -552,13 +553,17 @@ func (p *IngestionPipeline) StreamBatches(ctx context.Context, fromLeafIdx, targ
 						if logf == nil {
 							logf = klog.Warningf
 						}
-						formatted := wasmhost.FormatStderr(stderrMsg, stderrTruncated)
+						formatted := wasmhost.FormatStderrCapped(stderrMsg, stderrTruncated, maxWarningStderrBytes)
+						authTag := ""
+						if bundle.unauthenticated {
+							authTag = "; unauthenticated=true"
+						}
 						if suppressed > 0 {
-							logf("MapFn stderr on bundle %d (leaves [%d, %d); leaf[i] is relative to %d): %s (suppressed %d earlier stderr bundle logs)",
-								bundle.BundleIdx, startIdx, endIdx, startIdx, formatted, suppressed)
+							logf("MapFn stderr on bundle %d (leaves [%d, %d); leaf[i] is relative to %d%s): %s (suppressed %d earlier stderr bundle logs)",
+								bundle.BundleIdx, startIdx, endIdx, startIdx, authTag, formatted, suppressed)
 						} else {
-							logf("MapFn stderr on bundle %d (leaves [%d, %d); leaf[i] is relative to %d): %s",
-								bundle.BundleIdx, startIdx, endIdx, startIdx, formatted)
+							logf("MapFn stderr on bundle %d (leaves [%d, %d); leaf[i] is relative to %d%s): %s",
+								bundle.BundleIdx, startIdx, endIdx, startIdx, authTag, formatted)
 						}
 					}
 				}

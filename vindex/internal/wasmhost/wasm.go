@@ -87,13 +87,15 @@ func (zeroReader) Read(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// boundedStderr captures up to limit bytes of guest stderr output while always
-// reporting full writes back to WASI so guest behavior and determinism never
-// depend on the host capture cap.
+// boundedStderr is a lazily allocated tail ring buffer capturing up to limit
+// trailing bytes of guest stderr output while always reporting full writes back
+// to WASI so guest behavior and determinism never depend on the host capture cap.
+// Retaining the tail ensures Go panic stack traces survive earlier diagnostic logs.
 type boundedStderr struct {
-	buf       []byte
-	limit     int
-	truncated bool
+	buf     []byte
+	limit   int
+	pos     int
+	wrapped bool
 }
 
 func (b *boundedStderr) Write(p []byte) (int, error) {
@@ -101,49 +103,90 @@ func (b *boundedStderr) Write(p []byte) (int, error) {
 		return 0, nil
 	}
 	if b.limit <= 0 {
-		b.truncated = true
+		b.wrapped = true
 		return len(p), nil
 	}
-	rem := b.limit - len(b.buf)
-	if rem > 0 {
-		if b.buf == nil {
-			initCap := min(b.limit, max(256, len(p)))
-			b.buf = make([]byte, 0, initCap)
+	if b.buf == nil {
+		b.buf = make([]byte, b.limit)
+	}
+	if len(p) >= b.limit {
+		// Copy only the trailing limit bytes in O(limit) time.
+		if len(p) > b.limit || b.pos > 0 || b.wrapped {
+			b.wrapped = true
 		}
+		copy(b.buf, p[len(p)-b.limit:])
+		b.pos = 0
+		if !b.wrapped {
+			// Exact-limit first write into an empty buffer is not truncated.
+			b.pos = b.limit
+		}
+		return len(p), nil
+	}
+	if !b.wrapped {
+		rem := b.limit - b.pos
 		if len(p) <= rem {
-			b.buf = append(b.buf, p...)
-		} else {
-			b.buf = append(b.buf, p[:rem]...)
-			b.truncated = true
+			copy(b.buf[b.pos:], p)
+			b.pos += len(p)
+			return len(p), nil
 		}
-	} else {
-		b.truncated = true
+		copy(b.buf[b.pos:], p[:rem])
+		overflow := len(p) - rem
+		copy(b.buf[:overflow], p[rem:])
+		b.pos = overflow
+		b.wrapped = true
+		return len(p), nil
+	}
+	first := min(len(p), b.limit-b.pos)
+	copy(b.buf[b.pos:], p[:first])
+	b.pos = (b.pos + first) % b.limit
+	if first < len(p) {
+		rem := len(p) - first
+		copy(b.buf[:rem], p[first:])
+		b.pos = rem
 	}
 	return len(p), nil
 }
 
 func (b *boundedStderr) Reset() {
-	b.buf = b.buf[:0]
-	b.truncated = false
+	b.pos = 0
+	b.wrapped = false
 }
 
 func (b *boundedStderr) Snapshot() (string, bool) {
-	if len(b.buf) == 0 {
-		return "", b.truncated
+	if b.buf == nil || (!b.wrapped && b.pos == 0) {
+		return "", b.wrapped
 	}
-	return string(b.buf), b.truncated
+	if !b.wrapped {
+		return string(b.buf[:b.pos]), false
+	}
+	out := make([]byte, b.limit)
+	n := copy(out, b.buf[b.pos:])
+	copy(out[n:], b.buf[:b.pos])
+	return string(out), true
 }
 
 // FormatStderr safely quotes untrusted guest stderr bytes for single-line host
-// logs and error messages, escaping control characters and ANSI sequences.
+// logs and error messages using strconv.QuoteToASCII, escaping control chars,
+// ANSI sequences, C1 controls, and Unicode bidi overrides.
 func FormatStderr(raw string, truncated bool) string {
+	return FormatStderrCapped(raw, truncated, 0)
+}
+
+// FormatStderrCapped formats raw stderr like FormatStderr, slicing to the
+// trailing maxRawBytes before quoting (so escape sequences are never split)
+// when maxRawBytes > 0.
+func FormatStderrCapped(raw string, truncated bool, maxRawBytes int) string {
 	trimmed := strings.TrimRight(raw, "\r\n")
 	if trimmed == "" {
 		trimmed = raw
 	}
-	out := strconv.Quote(trimmed)
+	if maxRawBytes > 0 && len(trimmed) > maxRawBytes {
+		trimmed = trimmed[len(trimmed)-maxRawBytes:]
+		truncated = true
+	}
+	out := strconv.QuoteToASCII(trimmed)
 	if truncated {
-		return out + " [truncated]"
+		return "[truncated] " + out
 	}
 	return out
 }
@@ -252,6 +295,9 @@ func (h *WASMHost) instantiateInstance(ctx context.Context) (*wasmInstance, erro
 
 	mod, err := getSharedRuntime().InstantiateModule(ctx, h.compiled, wasiConfig)
 	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, fmt.Errorf("wasm instantiation interrupted: %w", ctx.Err())
+		}
 		if stderrMsg, truncated := inst.stderr.Snapshot(); stderrMsg != "" {
 			return nil, fmt.Errorf("%w (guest stderr: %s)", err, FormatStderr(stderrMsg, truncated))
 		}
