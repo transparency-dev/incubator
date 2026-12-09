@@ -130,10 +130,23 @@ func runTestCmd(ctx context.Context, args []string) error {
 	// bundle_size times (and does not spuriously trip the 4 KiB truncation cap).
 	if *bundleSize > 1 && stderrMsg != "" {
 		entries = slices.Clone(entries)
-		if _, err := runner.MapBundle(ctx, [][]byte{inputBytes}); err != nil {
+		singleRes, err := runner.MapBundle(ctx, [][]byte{inputBytes})
+		if err != nil {
 			return fmt.Errorf("single-leaf MapBundle execution failed: %w", err)
 		}
 		stderrMsg, stderrTruncated = runner.LastStderr()
+		if len(singleRes) != 1 || !slices.Equal(singleRes[0], entries) {
+			var got []wasmhost.MappedEntry
+			if len(singleRes) > 0 {
+				got = singleRes[0]
+			}
+			if stderrMsg != "" {
+				return fmt.Errorf("non-deterministic output between bundle_size=%d and single-leaf run: got %v, want %v (guest stderr: %s)",
+					*bundleSize, got, entries, wasmhost.FormatStderr(stderrMsg, stderrTruncated))
+			}
+			return fmt.Errorf("non-deterministic output between bundle_size=%d and single-leaf run: got %v, want %v",
+				*bundleSize, got, entries)
+		}
 	}
 
 	if *format == "json" {

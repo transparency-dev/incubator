@@ -257,3 +257,53 @@ func TestPipeline_MidBundleSliceLogsRelativeOffsetBase(t *testing.T) {
 		t.Fatalf("unexpected mid-bundle stderr log: %s", logs[0])
 	}
 }
+
+type unauthMockTileFetcher struct {
+	*mockTileFetcher
+}
+
+func (f *unauthMockTileFetcher) FetchTiles(ctx context.Context, startIdx, count uint64) ([]*LeafBundle, error) {
+	bundles, err := f.mockTileFetcher.FetchTiles(ctx, startIdx, count)
+	if err != nil {
+		return nil, err
+	}
+	for _, b := range bundles {
+		b.unauthenticated = true
+	}
+	return bundles, nil
+}
+
+func TestPipeline_UnauthenticatedBundleTaggedAndWarningCapped(t *testing.T) {
+	host := wasmhosttest.Host()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// 8 KiB stderr flood on an unauthenticated bundle (skipTileAuth compact-range scan).
+	leaves := [][]byte{[]byte("\x05")}
+	fetcher := &unauthMockTileFetcher{
+		mockTileFetcher: &mockTileFetcher{leaves: leaves, origin: "unauth-log", bundleSize: 4},
+	}
+	pipeline := NewPipeline(fetcher, nil, host, 1)
+	pipeline.bundleSize = 4
+
+	var logs []string
+	pipeline.stderrLogf = func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}
+
+	batchChan, errChan := pipeline.StreamBatches(ctx, 0, 1)
+	for range batchChan {
+	}
+	if err := <-errChan; err != nil {
+		t.Fatalf("StreamBatches failed: %v", err)
+	}
+	if len(logs) != 1 {
+		t.Fatalf("got %d logs, want 1: %v", len(logs), logs)
+	}
+	if !strings.Contains(logs[0], "unauthenticated=true") {
+		t.Fatalf("expected unauthenticated=true tag in warning log, got: %s", logs[0])
+	}
+	if !strings.Contains(logs[0], "[truncated]") || len(logs[0]) > maxWarningStderrBytes+256 {
+		t.Fatalf("expected capped truncated warning log (len=%d), got: %s", len(logs[0]), logs[0])
+	}
+}

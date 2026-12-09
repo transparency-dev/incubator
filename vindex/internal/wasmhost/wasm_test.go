@@ -682,27 +682,71 @@ func TestBoundedStderr(t *testing.T) {
 		t.Fatalf("Snapshot 1 = (%q, %v), want (\"abcd\", false)", s, trunc)
 	}
 
-	// Oversized write must still report full length written to WASI while truncating capture.
-	n, err = b.Write([]byte("efghijkl"))
-	if err != nil || n != 8 {
-		t.Fatalf("Write 2 = (%d, %v), want (8, nil)", n, err)
+	// Exact-limit write without overflow is not truncated.
+	n, err = b.Write([]byte("efgh"))
+	if err != nil || n != 4 {
+		t.Fatalf("Write 2 = (%d, %v), want (4, nil)", n, err)
 	}
-	if s, trunc := b.Snapshot(); s != "abcdefgh" || !trunc {
-		t.Fatalf("Snapshot 2 = (%q, %v), want (\"abcdefgh\", true)", s, trunc)
+	if s, trunc := b.Snapshot(); s != "abcdefgh" || trunc {
+		t.Fatalf("Snapshot 2 = (%q, %v), want (\"abcdefgh\", false)", s, trunc)
 	}
 
-	// Further writes past cap must still succeed with full length.
-	n, err = b.Write([]byte("zzzz"))
-	if err != nil || n != 4 {
-		t.Fatalf("Write 3 = (%d, %v), want (4, nil)", n, err)
+	// Wrapping write retains trailing bytes and marks truncated.
+	n, err = b.Write([]byte("ijk"))
+	if err != nil || n != 3 {
+		t.Fatalf("Write 3 = (%d, %v), want (3, nil)", n, err)
 	}
-	if s, trunc := b.Snapshot(); s != "abcdefgh" || !trunc {
-		t.Fatalf("Snapshot 3 = (%q, %v), want (\"abcdefgh\", true)", s, trunc)
+	if s, trunc := b.Snapshot(); s != "defghijk" || !trunc {
+		t.Fatalf("Snapshot 3 = (%q, %v), want (\"defghijk\", true)", s, trunc)
+	}
+
+	// Oversized single write retains only trailing limit bytes in O(limit) and reports full length.
+	n, err = b.Write([]byte("0123456789ABCDEF"))
+	if err != nil || n != 16 {
+		t.Fatalf("Write 4 = (%d, %v), want (16, nil)", n, err)
+	}
+	if s, trunc := b.Snapshot(); s != "89ABCDEF" || !trunc {
+		t.Fatalf("Snapshot 4 = (%q, %v), want (\"89ABCDEF\", true)", s, trunc)
+	}
+
+	// Another short write wraps past the end of the ring cleanly.
+	n, err = b.Write([]byte("xy"))
+	if err != nil || n != 2 {
+		t.Fatalf("Write 5 = (%d, %v), want (2, nil)", n, err)
+	}
+	if s, trunc := b.Snapshot(); s != "ABCDEFxy" || !trunc {
+		t.Fatalf("Snapshot 5 = (%q, %v), want (\"ABCDEFxy\", true)", s, trunc)
+	}
+
+	// Advance pos to 6 then write 4 bytes to exercise the wrapped split-copy branch (pos=6..8 + 0..2).
+	if n, err := b.Write([]byte("1234")); err != nil || n != 4 {
+		t.Fatalf("Write 5b = (%d, %v), want (4, nil)", n, err)
+	}
+	if n, err := b.Write([]byte("PQRS")); err != nil || n != 4 {
+		t.Fatalf("Write 5c (split wrap) = (%d, %v), want (4, nil)", n, err)
+	}
+	if s, trunc := b.Snapshot(); s != "1234PQRS" || !trunc {
+		t.Fatalf("Snapshot 5c = (%q, %v), want (\"1234PQRS\", true)", s, trunc)
 	}
 
 	b.Reset()
 	if s, trunc := b.Snapshot(); s != "" || trunc {
 		t.Fatalf("Snapshot after Reset = (%q, %v), want (\"\", false)", s, trunc)
+	}
+
+	// Exact-limit first write into an empty buffer is not truncated; exact-limit write onto non-empty buffer IS truncated.
+	n, err = b.Write([]byte("12345678"))
+	if err != nil || n != 8 {
+		t.Fatalf("Write 6 = (%d, %v), want (8, nil)", n, err)
+	}
+	if s, trunc := b.Snapshot(); s != "12345678" || trunc {
+		t.Fatalf("Snapshot 6 = (%q, %v), want (\"12345678\", false)", s, trunc)
+	}
+	if n, err := b.Write([]byte("abcdefgh")); err != nil || n != 8 {
+		t.Fatalf("Write 7 (exact-limit overwrite) = (%d, %v), want (8, nil)", n, err)
+	}
+	if s, trunc := b.Snapshot(); s != "abcdefgh" || !trunc {
+		t.Fatalf("Snapshot 7 = (%q, %v), want (\"abcdefgh\", true)", s, trunc)
 	}
 
 	// Zero-limit writer still reports full write and marks truncated cleanly.
@@ -717,10 +761,11 @@ func TestBoundedStderr(t *testing.T) {
 
 func TestFormatStderr(t *testing.T) {
 	tests := []struct {
-		name      string
-		raw       string
-		truncated bool
-		want      string
+		name        string
+		raw         string
+		truncated   bool
+		maxRawBytes int
+		want        string
 	}{
 		{
 			name: "trims trailing newlines and quotes",
@@ -728,9 +773,9 @@ func TestFormatStderr(t *testing.T) {
 			want: `"leaf[2]: skipped key"`,
 		},
 		{
-			name: "escapes control chars and ANSI sequences",
-			raw:  "leaf[0]: bad\x1b[31m\nforged line\x00",
-			want: `"leaf[0]: bad\x1b[31m\nforged line\x00"`,
+			name: "escapes control chars, ANSI sequences, and Unicode bidi overrides",
+			raw:  "leaf[0]: bad\x1b[31m\u202e\nforged line\x00",
+			want: `"leaf[0]: bad\x1b[31m\u202e\nforged line\x00"`,
 		},
 		{
 			name: "preserves newline-only output",
@@ -738,16 +783,26 @@ func TestFormatStderr(t *testing.T) {
 			want: `"\n"`,
 		},
 		{
-			name:      "appends truncated marker",
+			name:      "prepends truncated marker for tail ring",
 			raw:       "partial",
 			truncated: true,
-			want:      `"partial" [truncated]`,
+			want:      `[truncated] "partial"`,
+		},
+		{
+			name:        "caps raw tail before quoting so escapes never split",
+			raw:         "earlier context... leaf[9]: \x1b[31merr",
+			maxRawBytes: 12,
+			want:        `[truncated] "9]: \x1b[31merr"`,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := FormatStderr(tc.raw, tc.truncated); got != tc.want {
-				t.Fatalf("FormatStderr(%q, %v) = %q, want %q", tc.raw, tc.truncated, got, tc.want)
+			got := FormatStderr(tc.raw, tc.truncated)
+			if tc.maxRawBytes > 0 {
+				got = FormatStderrCapped(tc.raw, tc.truncated, tc.maxRawBytes)
+			}
+			if got != tc.want {
+				t.Fatalf("FormatStderr(%q, %v, cap=%d) = %q, want %q", tc.raw, tc.truncated, tc.maxRawBytes, got, tc.want)
 			}
 		})
 	}
@@ -837,6 +892,31 @@ func TestWASMHost_PanicSurfacesStderrInError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "injected trap: NUL byte in leaf") {
 		t.Fatalf("expected guest panic message in error, got: %v", err)
+	}
+}
+
+func TestWASMHost_PanicSurvivesPriorStderrFlood(t *testing.T) {
+	ctx := t.Context()
+	host, err := NewWASMHost(ctx, wasmtest.Bytes(), 1)
+	if err != nil {
+		t.Fatalf("NewWASMHost failed: %v", err)
+	}
+	defer func() { _ = host.Close(ctx) }()
+
+	// Leaf 0 floods 8 KiB (>4 KiB cap) to stderr; leaf 1 panics.
+	// The tail ring buffer must retain the trailing panic message instead of dropping it.
+	_, err = host.MapBundle(ctx, [][]byte{
+		[]byte("\x05"),
+		[]byte("\x00trap_after_flood"),
+	})
+	if !errors.Is(err, ErrWasmHalt) {
+		t.Fatalf("expected ErrWasmHalt, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "injected trap: NUL byte in leaf") {
+		t.Fatalf("expected guest panic message to survive prior stderr flood, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "[truncated]") {
+		t.Fatalf("expected [truncated] marker after stderr flood, got: %v", err)
 	}
 }
 

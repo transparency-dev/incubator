@@ -17,9 +17,7 @@ package sdk
 
 import (
 	"encoding/binary"
-	"io"
-	"os"
-	"strconv"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -27,6 +25,13 @@ const (
 	// maxBufferSize is the static arena buffer size (4MB to accommodate 256-leaf bundles).
 	maxBufferSize   = 4 * 1024 * 1024
 	maxBundleLeaves = 256
+
+	// maxLogLineBytes bounds a single formatted sdk.Log line (prefix + message + newline).
+	maxLogLineBytes = 256
+
+	// maxBundleLogs caps sdk.Log WASI fd_write calls per map_bundle invocation so an
+	// adversarial leaf cannot trigger an FFI storm; Go runtime panics bypass sdk.Log.
+	maxBundleLogs = 32
 )
 
 // EmitMapFunc maps a raw input log leaf to search key preimages via an emitter callback.
@@ -36,12 +41,14 @@ var (
 	registeredEmitMapFunc EmitMapFunc
 	inputBuf              [maxBufferSize]byte
 	outputBuf             [maxBufferSize]byte
-	logBuf                [256]byte
 	emitOutOffset         int
 	emitKeyCount          int
 	emitOverflow          bool
-	currentLeafOffset               = -1
-	stderrWriter          io.Writer = os.Stderr
+
+	// activeLeafOffset stores (offset + 1) while inside executeBundle, or 0 outside
+	// (avoiding a package init() and keeping concurrent native tests race-free).
+	activeLeafOffset atomic.Int32
+	bundleLogCount   atomic.Int32
 )
 
 // RegisterEmit registers a streaming plugin using an emitter callback.
@@ -49,54 +56,103 @@ func RegisterEmit(fn EmitMapFunc) {
 	registeredEmitMapFunc = fn
 }
 
-// LeafOffset returns the 0-based index of the leaf currently being mapped
-// within the current map_bundle invocation slice (0..255), or -1 when called
-// outside map_bundle.
+// Log writes a single diagnostic line to guest stderr. When called from inside
+// a map_bundle invocation, the line is prefixed with the current entry's 0-based
+// offset within the bundle slice (for example, "leaf[42]: skipped invalid key").
 //
-// WARNING: This offset is for diagnostics only and MUST NOT influence emitted
-// keys. During live tailing or suffix indexing (from % 256 != 0), the host may
-// pass a sub-slice of a 256-leaf bundle starting at startIdx, so the same log
-// entry can observe different LeafOffset values across indexers and auditors.
-func LeafOffset() int {
-	return currentLeafOffset
-}
-
-// Log writes a diagnostic message to guest stderr, prefixed with the current
-// leaf's 0-based offset within the current map_bundle slice when called during
-// mapping (for example, "leaf[42]: skipped key: exceeds 1024 bytes").
-//
-// The host captures stderr in a small bounded buffer for operator logging and
-// debugging without affecting indexed keys or determinism. In host logs,
-// leaf[i] corresponds to global leaf index startIdx + i.
+// The host captures stderr in a small bounded buffer for operator diagnostics
+// without affecting indexed keys or determinism. In host logs, leaf[i] corresponds
+// to global leaf index startIdx + i. Calls are capped per bundle invocation to
+// prevent FFI overhead on malformed input bursts.
 func Log(msg string) {
-	if msg == "" || stderrWriter == nil {
+	msg = trimTrailingNewlines(msg)
+	if msg == "" {
 		return
 	}
-	var prefixBuf [24]byte
-	var prefix []byte
-	if currentLeafOffset >= 0 {
-		prefix = append(prefixBuf[:0], "leaf["...)
-		prefix = strconv.AppendInt(prefix, int64(currentLeafOffset), 10)
-		prefix = append(prefix, "]: "...)
+
+	rawOff := activeLeafOffset.Load()
+	if rawOff > 0 {
+		if bundleLogCount.Load() > maxBundleLogs {
+			return
+		}
+		n := bundleLogCount.Add(1)
+		if n > maxBundleLogs+1 {
+			return
+		}
+		if n == maxBundleLogs+1 {
+			msg = "sdk.Log per-bundle cap reached; suppressing further logs in this bundle"
+		}
 	}
-	// Assemble into a single write so the host sees one WASI fd_write per Log call.
-	addNewline := msg[len(msg)-1] != '\n'
-	need := len(prefix) + len(msg)
-	if addNewline {
-		need++
+
+	var lineBuf [maxLogLineBytes]byte
+	line := formatLogLine(lineBuf[:0], rawOff, msg)
+	writeStderr(line)
+}
+
+func trimTrailingNewlines(s string) string {
+	end := len(s)
+	for end > 0 && (s[end-1] == '\n' || s[end-1] == '\r') {
+		end--
 	}
-	var out []byte
-	if need <= len(logBuf) {
-		out = logBuf[:0]
-	} else {
-		out = make([]byte, 0, need)
+	return s[:end]
+}
+
+func appendUintDecimal(dst []byte, v uint32) []byte {
+	var tmp [10]byte
+	i := len(tmp)
+	for {
+		i--
+		tmp[i] = byte('0' + v%10)
+		v /= 10
+		if v == 0 {
+			break
+		}
 	}
-	out = append(out, prefix...)
-	out = append(out, msg...)
-	if addNewline {
-		out = append(out, '\n')
+	return append(dst, tmp[i:]...)
+}
+
+// formatLogLine writes an optional "leaf[i]: " prefix, normalized message bytes
+// (replacing embedded CR/LF with spaces and truncating with "..." if oversized),
+// and a guaranteed trailing '\n' into dst (whose capacity is maxLogLineBytes).
+func formatLogLine(dst []byte, rawOff int32, msg string) []byte {
+	if rawOff > 0 {
+		dst = append(dst, "leaf["...)
+		dst = appendUintDecimal(dst, uint32(rawOff-1))
+		dst = append(dst, "]: "...)
 	}
-	_, _ = stderrWriter.Write(out)
+
+	// Reserve 1 byte for the guaranteed trailing newline.
+	avail := cap(dst) - len(dst) - 1
+	if avail <= 0 {
+		return append(dst[:cap(dst)-1], '\n')
+	}
+
+	truncated := false
+	limit := len(msg)
+	if limit > avail {
+		truncated = true
+		const ellipsis = "..."
+		if avail > len(ellipsis) {
+			limit = avail - len(ellipsis)
+		} else {
+			limit = 0
+		}
+	}
+
+	for i := 0; i < limit; i++ {
+		c := msg[i]
+		if c == '\n' || c == '\r' {
+			c = ' '
+		}
+		dst = append(dst, c)
+	}
+	if truncated {
+		const ellipsis = "..."
+		if cap(dst)-len(dst)-1 >= len(ellipsis) {
+			dst = append(dst, ellipsis...)
+		}
+	}
+	return append(dst, '\n')
 }
 
 //go:wasmexport map_bundle
@@ -177,9 +233,8 @@ func executeBundle(inPtr, inLen uint32) (uint32, uint32) {
 	keyCountsOffset := 4
 	outOffset := 4 + int(leafCount)*4
 
-	defer func() {
-		currentLeafOffset = -1
-	}()
+	bundleLogCount.Store(0)
+	defer activeLeafOffset.Store(0)
 	for i := uint32(0); i < leafCount; i++ {
 		start := binary.LittleEndian.Uint32(offsetTable[i*4 : (i+1)*4])
 		end := binary.LittleEndian.Uint32(offsetTable[(i+1)*4 : (i+2)*4])
@@ -190,7 +245,7 @@ func executeBundle(inPtr, inLen uint32) (uint32, uint32) {
 		leafBytes := payload[start:end]
 
 		if registeredEmitMapFunc != nil {
-			currentLeafOffset = int(i)
+			activeLeafOffset.Store(int32(i) + 1)
 			emitOutOffset = outOffset
 			emitKeyCount = 0
 			registeredEmitMapFunc(leafBytes, emitKey)
