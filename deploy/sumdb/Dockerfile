@@ -1,5 +1,5 @@
 # Multi-target build for the VIndex SumDB Docker Compose stack (sumdbproxy + vindexd)
-FROM golang:1.27.4-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 
 WORKDIR /build
 COPY go.mod go.sum ./
