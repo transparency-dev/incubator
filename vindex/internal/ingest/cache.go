@@ -15,6 +15,7 @@
 package ingest
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -268,20 +269,28 @@ func (c *ManagedTileCache) PruneBefore(watermark uint64) (int, error) {
 	return prunedCount, nil
 }
 
+// bundleCacheMagicV2 identifies v2 on-disk LeafBundle cache files where every leaf
+// is stored as its authenticated RFC 6962 preimage (e.g. Static-CT MerkleTreeLeaf).
+// Legacy unversioned v1 files fail header validation and are auto-evicted by GetBundle.
+var bundleCacheMagicV2 = [8]byte{'V', 'I', 'N', 'D', 'X', 'B', 0x00, 0x02}
+
+const bundleCacheHeaderSize = 8 + 8 + 4 // magic(8B) | StartLeafIdx(8B) | numLeaves(4B)
+
 func marshalBundleInto(buf []byte, b *LeafBundle) []byte {
 	var totalLeavesLen int
 	for _, l := range b.Leaves {
 		totalLeavesLen += 4 + len(l)
 	}
-	totalLen := 12 + totalLeavesLen
+	totalLen := bundleCacheHeaderSize + totalLeavesLen
 	if cap(buf) < totalLen {
 		buf = make([]byte, totalLen)
 	} else {
 		buf = buf[:totalLen]
 	}
-	binary.BigEndian.PutUint64(buf[0:8], b.StartLeafIdx)
-	binary.BigEndian.PutUint32(buf[8:12], uint32(len(b.Leaves)))
-	offset := 12
+	copy(buf[0:8], bundleCacheMagicV2[:])
+	binary.BigEndian.PutUint64(buf[8:16], b.StartLeafIdx)
+	binary.BigEndian.PutUint32(buf[16:20], uint32(len(b.Leaves)))
+	offset := bundleCacheHeaderSize
 	for _, l := range b.Leaves {
 		binary.BigEndian.PutUint32(buf[offset:offset+4], uint32(len(l)))
 		offset += 4
@@ -292,16 +301,19 @@ func marshalBundleInto(buf []byte, b *LeafBundle) []byte {
 }
 
 func unmarshalBundle(data []byte, bundleIdx uint64) (*LeafBundle, error) {
-	if len(data) < 12 {
+	if len(data) < bundleCacheHeaderSize {
 		return nil, errors.New("bundle data too short")
 	}
-	startLeafIdx := binary.BigEndian.Uint64(data[0:8])
-	numLeaves := binary.BigEndian.Uint32(data[8:12])
-	if uint64(numLeaves) > uint64(len(data)-12)/4 {
+	if !bytes.Equal(data[0:8], bundleCacheMagicV2[:]) {
+		return nil, errors.New("unsupported or legacy bundle cache format")
+	}
+	startLeafIdx := binary.BigEndian.Uint64(data[8:16])
+	numLeaves := binary.BigEndian.Uint32(data[16:20])
+	if uint64(numLeaves) > uint64(len(data)-bundleCacheHeaderSize)/4 {
 		return nil, errors.New("bundle leaf count exceeds data length")
 	}
 	leaves := make([][]byte, 0, numLeaves)
-	offset := 12
+	offset := bundleCacheHeaderSize
 	for i := uint32(0); i < numLeaves; i++ {
 		if offset+4 > len(data) {
 			return nil, errors.New("bundle truncated")

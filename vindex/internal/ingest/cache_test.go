@@ -66,7 +66,7 @@ func BenchmarkMarshalBundleInto(b *testing.B) {
 		bundle.Leaves[i] = leaf
 	}
 
-	buf := make([]byte, 12+leavesPerBundle*(4+leafSize))
+	buf := make([]byte, bundleCacheHeaderSize+leavesPerBundle*(4+leafSize))
 	b.ReportAllocs()
 	for b.Loop() {
 		_ = marshalBundleInto(buf, bundle)
@@ -198,12 +198,21 @@ func TestManagedTileCache_CorruptFileTreatedAsCacheMiss(t *testing.T) {
 	b0 := &LeafBundle{BundleIdx: 0, StartLeafIdx: 0, Leaves: [][]byte{[]byte("leaf0")}}
 	p0 := filepath.Join(dir, "000000", "bundle_0000000000000000.dat")
 
+	v2Header := func(numLeaves []byte, tail ...byte) []byte {
+		out := append([]byte(nil), bundleCacheMagicV2[:]...)
+		out = append(out, 0, 0, 0, 0, 0, 0, 0, 0) // StartLeafIdx = 0
+		out = append(out, numLeaves...)
+		return append(out, tail...)
+	}
 	corruptPayloads := [][]byte{
 		[]byte("short"),
-		// 12-byte header with numLeaves = 0xFFFFFFFF (must not OOM)
-		{0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff},
-		// Valid 0-leaf header followed by trailing garbage
-		{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xaa},
+		// Legacy unversioned v1 bundle file (StartLeafIdx=0, numLeaves=1, len=5, "leaf0"):
+		// must be evicted on upgrade so stale raw Static-CT TileLeaf caches are never served.
+		{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 5, 'l', 'e', 'a', 'f', '0'},
+		// v2 header with numLeaves = 0xFFFFFFFF (must not OOM)
+		v2Header([]byte{0xff, 0xff, 0xff, 0xff}),
+		// Valid v2 0-leaf header followed by trailing garbage
+		v2Header([]byte{0, 0, 0, 0}, 0xaa),
 	}
 
 	for _, payload := range corruptPayloads {

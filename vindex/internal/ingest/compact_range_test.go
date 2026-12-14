@@ -421,25 +421,61 @@ func TestCompactRangeAt_ErrorsTamperAndCacheEviction(t *testing.T) {
 	})
 }
 
-func makeStaticCTLeaf(t *testing.T, seq uint64) ([]byte, [sha256.Size]byte) {
+func makeStaticCTPrecertLeaf(t *testing.T, seq uint64) ([]byte, []byte, [sha256.Size]byte) {
 	t.Helper()
-	// Valid Static-CT x509_entry TileLeaf:
-	// timestamp (8B) | entry_type=0 (2B) | cert_len=3 (3B) | cert (3B) | ext_len=8 (2B) | leaf_index ext (8B) | fp_len=0 (2B)
+	// Valid Static-CT precert_entry TileLeaf with unauthenticated PreCertificate and chain fingerprint:
+	// timestamp (8B) | entry_type=1 (2B) | issuer_key_hash (32B) | tbs_len=4 (3B) | tbs (4B) |
+	// ext_len=8 (2B) | leaf_index ext (8B) | precert_len=5 (3B) | precert (5B) | fp_len=32 (2B) | fp (32B)
+	raw := []byte{
+		0x00, 0x00, 0x01, 0x8b, 0xcf, 0xee, 0x58, byte(seq),
+		0x00, 0x01, // entry_type = 1 (precert_entry)
+	}
+	raw = append(raw, bytes.Repeat([]byte{0x11}, 32)...) // issuer_key_hash
+	raw = append(raw,
+		0x00, 0x00, 0x04, 0x30, 0x02, 0x01, byte(seq), // tbs_certificate
+		0x00, 0x08, 0x00, 0x00, 0x05,
+		byte(seq >> 32), byte(seq >> 24), byte(seq >> 16), byte(seq >> 8), byte(seq),
+		0x00, 0x00, 0x05, 0xde, 0xad, 0xbe, 0xef, byte(seq), // unauthenticated pre_certificate
+		0x00, 0x20,
+	)
+	raw = append(raw, bytes.Repeat([]byte{0xef}, 32)...) // unauthenticated chain fingerprint
+	parsed, rem, err := sunlight.ReadTileLeaf(raw)
+	if err != nil || len(rem) != 0 {
+		t.Fatalf("sunlight.ReadTileLeaf(precert %d) failed: %v (rem=%d)", seq, err, len(rem))
+	}
+	mtl := parsed.MerkleTreeLeaf()
+	if bytes.Equal(raw, mtl) {
+		t.Fatalf("expected precert MerkleTreeLeaf to differ from raw Static-CT TileLeaf")
+	}
+	var leafHash [sha256.Size]byte
+	copy(leafHash[:], rfc6962.DefaultHasher.HashLeaf(mtl))
+	return raw, mtl, leafHash
+}
+
+func makeStaticCTLeaf(t *testing.T, seq uint64) ([]byte, []byte, [sha256.Size]byte) {
+	t.Helper()
+	// Valid Static-CT x509_entry TileLeaf with 1 unauthenticated 32-byte chain fingerprint:
+	// timestamp (8B) | entry_type=0 (2B) | cert_len=3 (3B) | cert (3B) | ext_len=8 (2B) | leaf_index ext (8B) | fp_len=32 (2B) | fp (32B)
 	raw := []byte{
 		0x00, 0x00, 0x01, 0x8b, 0xcf, 0xee, 0x58, byte(seq),
 		0x00, 0x00,
 		0x00, 0x00, 0x03, 0x30, 0x01, byte(seq),
 		0x00, 0x08, 0x00, 0x00, 0x05,
 		byte(seq >> 32), byte(seq >> 24), byte(seq >> 16), byte(seq >> 8), byte(seq),
-		0x00, 0x00,
+		0x00, 0x20,
 	}
+	raw = append(raw, bytes.Repeat([]byte{0xab}, 32)...)
 	parsed, rem, err := sunlight.ReadTileLeaf(raw)
 	if err != nil || len(rem) != 0 {
 		t.Fatalf("sunlight.ReadTileLeaf(%d) failed: %v (rem=%d)", seq, err, len(rem))
 	}
+	mtl := parsed.MerkleTreeLeaf()
+	if bytes.Equal(raw, mtl) {
+		t.Fatalf("expected MerkleTreeLeaf to differ from raw Static-CT TileLeaf")
+	}
 	var leafHash [sha256.Size]byte
-	copy(leafHash[:], rfc6962.DefaultHasher.HashLeaf(parsed.MerkleTreeLeaf()))
-	return raw, leafHash
+	copy(leafHash[:], rfc6962.DefaultHasher.HashLeaf(mtl))
+	return raw, mtl, leafHash
 }
 
 func TestTiledFetcher_SkipTileAuth_EntryCountValidation(t *testing.T) {
@@ -505,29 +541,46 @@ func TestTiledFetcher_SkipTileAuth_EntryCountValidation(t *testing.T) {
 	t.Run("static_ct_unverified_and_verified_parsing", func(t *testing.T) {
 		var tile3 []byte
 		var treeTile3 []byte
+		rawLeaves := make([][]byte, 3)
+		wantMTLs := make([][]byte, 3)
 		wantHashes := make([][sha256.Size]byte, 3)
 		for i := range uint64(3) {
-			raw, hh := makeStaticCTLeaf(t, i)
+			var raw, mtl []byte
+			var hh [sha256.Size]byte
+			if i == 1 {
+				raw, mtl, hh = makeStaticCTPrecertLeaf(t, i)
+			} else {
+				raw, mtl, hh = makeStaticCTLeaf(t, i)
+			}
+			rawLeaves[i] = raw
+			wantMTLs[i] = mtl
 			tile3 = append(tile3, raw...)
 			treeTile3 = append(treeTile3, hh[:]...)
 			wantHashes[i] = hh
 		}
 
-		// Verified parseAndVerifyStaticCTBundle must populate LeafHashes.
+		// Verified parseAndVerifyStaticCTBundle must emit RFC 6962 MerkleTreeLeaf preimages
+		// (excluding unauthenticated chain fingerprints) and matching LeafHashes.
 		verified, err := parseAndVerifyStaticCTBundle(tile3, treeTile3, 0, 3)
 		if err != nil {
 			t.Fatalf("parseAndVerifyStaticCTBundle failed: %v", err)
 		}
-		if len(verified.LeafHashes) != 3 {
-			t.Fatalf("verified Static-CT bundle LeafHashes len = %d, want 3", len(verified.LeafHashes))
+		if len(verified.Leaves) != 3 || len(verified.LeafHashes) != 3 {
+			t.Fatalf("verified Static-CT bundle counts = (%d, %d), want (3, 3)", len(verified.Leaves), len(verified.LeafHashes))
 		}
 		for i := range 3 {
+			if !bytes.Equal(verified.Leaves[i], wantMTLs[i]) {
+				t.Fatalf("verified Leaves[%d] = %x, want MerkleTreeLeaf %x", i, verified.Leaves[i], wantMTLs[i])
+			}
 			if verified.LeafHashes[i] != wantHashes[i] {
 				t.Fatalf("verified LeafHashes[%d] = %x, want %x", i, verified.LeafHashes[i], wantHashes[i])
 			}
+			if stdHash := hashStandardLeaves([][]byte{verified.Leaves[i]})[0]; stdHash != wantHashes[i] {
+				t.Fatalf("hashStandardLeaves(verified.Leaves[%d]) = %x, want %x", i, stdHash, wantHashes[i])
+			}
 		}
 
-		// Unverified partial tile succeeds with exact MerkleTreeLeaf hashes (!= HashLeaf(raw)).
+		// Unverified partial tile emits exact MerkleTreeLeaf preimages and hashes (!= HashLeaf(raw)).
 		unver, err := parseStaticCTBundleUnverified(tile3, 0, 3, 3)
 		if err != nil {
 			t.Fatalf("parseStaticCTBundleUnverified(p=3) failed: %v", err)
@@ -536,12 +589,17 @@ func TestTiledFetcher_SkipTileAuth_EntryCountValidation(t *testing.T) {
 			t.Fatalf("unexpected counts: leaves=%d hashes=%d", len(unver.Leaves), len(unver.LeafHashes))
 		}
 		for i := range 3 {
+			if !bytes.Equal(unver.Leaves[i], wantMTLs[i]) {
+				t.Fatalf("unverified Leaves[%d] = %x, want MerkleTreeLeaf %x", i, unver.Leaves[i], wantMTLs[i])
+			}
 			if unver.LeafHashes[i] != wantHashes[i] {
 				t.Fatalf("unverified LeafHashes[%d] = %x, want %x", i, unver.LeafHashes[i], wantHashes[i])
 			}
-			stdHash := hashStandardLeaves([][]byte{unver.Leaves[i]})[0]
-			if stdHash == unver.LeafHashes[i] {
-				t.Fatalf("expected Static-CT MerkleTreeLeaf hash to differ from standard raw-leaf hash for leaf %d", i)
+			if stdHash := hashStandardLeaves([][]byte{unver.Leaves[i]})[0]; stdHash != unver.LeafHashes[i] {
+				t.Fatalf("hashStandardLeaves(unver.Leaves[%d]) = %x, want %x", i, stdHash, unver.LeafHashes[i])
+			}
+			if rawHash := hashStandardLeaves([][]byte{rawLeaves[i]})[0]; rawHash == unver.LeafHashes[i] {
+				t.Fatalf("expected Static-CT MerkleTreeLeaf hash to differ from raw TileLeaf hash for leaf %d", i)
 			}
 		}
 
@@ -552,7 +610,7 @@ func TestTiledFetcher_SkipTileAuth_EntryCountValidation(t *testing.T) {
 		}
 
 		// Truncated partial tile (2 leaves when p=3) rejected.
-		if _, err := parseStaticCTBundleUnverified(tile3[:len(tile3)-len(unver.Leaves[2])], 0, 3, 3); err == nil {
+		if _, err := parseStaticCTBundleUnverified(tile3[:len(tile3)-len(rawLeaves[2])], 0, 3, 3); err == nil {
 			t.Fatal("expected error for truncated partial Static-CT bundle, got nil")
 		}
 
@@ -564,7 +622,7 @@ func TestTiledFetcher_SkipTileAuth_EntryCountValidation(t *testing.T) {
 		// Full 256-leaf tile succeeds; truncated (3 leaves) and oversized (257 leaves) rejected.
 		var tile256 []byte
 		for i := range uint64(layout.EntryBundleWidth) {
-			raw, _ := makeStaticCTLeaf(t, i)
+			raw, _, _ := makeStaticCTLeaf(t, i)
 			tile256 = append(tile256, raw...)
 		}
 		fullLB, err := parseStaticCTBundleUnverified(tile256, 0, 0, 256)
@@ -574,7 +632,7 @@ func TestTiledFetcher_SkipTileAuth_EntryCountValidation(t *testing.T) {
 		if _, err := parseStaticCTBundleUnverified(tile3, 0, 0, 256); err == nil {
 			t.Fatal("expected error for truncated full Static-CT bundle, got nil")
 		}
-		extraRaw, _ := makeStaticCTLeaf(t, 256)
+		extraRaw, _, _ := makeStaticCTLeaf(t, 256)
 		tile257 := append(bytes.Clone(tile256), extraRaw...)
 		if _, err := parseStaticCTBundleUnverified(tile257, 0, 0, 256); err == nil {
 			t.Fatal("expected error for oversized 257-leaf Static-CT bundle, got nil")
@@ -739,9 +797,11 @@ func TestIngestionPipeline_ComputeLeafHashesAndCacheSafety(t *testing.T) {
 		var dataTile, treeTile []byte
 		rf := compact.RangeFactory{Hash: rfc6962.DefaultHasher.HashChildren}
 		cr := rf.NewEmptyRange(0)
+		wantMTLs := make([][]byte, totalLeaves)
 		wantHashes := make([][sha256.Size]byte, totalLeaves)
 		for i := range uint64(totalLeaves) {
-			raw, hh := makeStaticCTLeaf(t, i)
+			raw, mtl, hh := makeStaticCTLeaf(t, i)
+			wantMTLs[i] = mtl
 			dataTile = append(dataTile, raw...)
 			treeTile = append(treeTile, hh[:]...)
 			wantHashes[i] = hh
@@ -808,8 +868,9 @@ func TestIngestionPipeline_ComputeLeafHashesAndCacheSafety(t *testing.T) {
 			t.Fatalf("expected unauthenticated Static-CT bundle not to be cached, got err=%v", err)
 		}
 
-		// 2. Verified fetch populates disk cache; subsequent run hits disk cache (which omits LeafHashes)
-		// and must STILL emit exact Static-CT MerkleTreeLeaf hashes via hashStaticCTLeaves.
+		// 2. Verified fetch populates disk cache with authenticated MerkleTreeLeaf preimages;
+		// subsequent run hits disk cache (which omits LeafHashes) and recomputes exact leaf hashes
+		// via hashStandardLeaves.
 		diskCache, err := NewManagedTileCache(t.TempDir(), DefaultBundleSize)
 		if err != nil {
 			t.Fatalf("NewManagedTileCache failed: %v", err)
@@ -843,6 +904,20 @@ func TestIngestionPipeline_ComputeLeafHashesAndCacheSafety(t *testing.T) {
 			for i, h := range passHashes {
 				if h != wantHashes[i] {
 					t.Fatalf("pass %d Static-CT leaf %d hash = %x, want %x", pass, i, h, wantHashes[i])
+				}
+			}
+			if pass == 0 {
+				cachedBundle, err := diskCache.GetBundle(0)
+				if err != nil {
+					t.Fatalf("diskCache.GetBundle(0) after pass 0 failed: %v", err)
+				}
+				if len(cachedBundle.Leaves) != totalLeaves {
+					t.Fatalf("cachedBundle.Leaves len = %d, want %d", len(cachedBundle.Leaves), totalLeaves)
+				}
+				for i := range totalLeaves {
+					if !bytes.Equal(cachedBundle.Leaves[i], wantMTLs[i]) {
+						t.Fatalf("cachedBundle.Leaves[%d] = %x, want MerkleTreeLeaf %x", i, cachedBundle.Leaves[i], wantMTLs[i])
+					}
 				}
 			}
 		}
