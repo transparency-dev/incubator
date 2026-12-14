@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -660,6 +661,340 @@ func TestZeroReader_Infinite(t *testing.T) {
 	for i, b := range buf {
 		if b != 0 {
 			t.Fatalf("buf[%d] = 0x%02x, want 0", i, b)
+		}
+	}
+}
+
+func TestBoundedStderr(t *testing.T) {
+	b := boundedStderr{limit: 8}
+	if b.buf != nil {
+		t.Fatal("expected lazy nil buffer before first write")
+	}
+	if s, trunc := b.Snapshot(); s != "" || trunc {
+		t.Fatalf("empty Snapshot = (%q, %v), want (\"\", false)", s, trunc)
+	}
+
+	n, err := b.Write([]byte("abcd"))
+	if err != nil || n != 4 {
+		t.Fatalf("Write 1 = (%d, %v), want (4, nil)", n, err)
+	}
+	if s, trunc := b.Snapshot(); s != "abcd" || trunc {
+		t.Fatalf("Snapshot 1 = (%q, %v), want (\"abcd\", false)", s, trunc)
+	}
+
+	// Exact-limit write without overflow is not truncated.
+	n, err = b.Write([]byte("efgh"))
+	if err != nil || n != 4 {
+		t.Fatalf("Write 2 = (%d, %v), want (4, nil)", n, err)
+	}
+	if s, trunc := b.Snapshot(); s != "abcdefgh" || trunc {
+		t.Fatalf("Snapshot 2 = (%q, %v), want (\"abcdefgh\", false)", s, trunc)
+	}
+
+	// Wrapping write retains trailing bytes and marks truncated.
+	n, err = b.Write([]byte("ijk"))
+	if err != nil || n != 3 {
+		t.Fatalf("Write 3 = (%d, %v), want (3, nil)", n, err)
+	}
+	if s, trunc := b.Snapshot(); s != "defghijk" || !trunc {
+		t.Fatalf("Snapshot 3 = (%q, %v), want (\"defghijk\", true)", s, trunc)
+	}
+
+	// Oversized single write retains only trailing limit bytes in O(limit) and reports full length.
+	n, err = b.Write([]byte("0123456789ABCDEF"))
+	if err != nil || n != 16 {
+		t.Fatalf("Write 4 = (%d, %v), want (16, nil)", n, err)
+	}
+	if s, trunc := b.Snapshot(); s != "89ABCDEF" || !trunc {
+		t.Fatalf("Snapshot 4 = (%q, %v), want (\"89ABCDEF\", true)", s, trunc)
+	}
+
+	// Another short write wraps past the end of the ring cleanly.
+	n, err = b.Write([]byte("xy"))
+	if err != nil || n != 2 {
+		t.Fatalf("Write 5 = (%d, %v), want (2, nil)", n, err)
+	}
+	if s, trunc := b.Snapshot(); s != "ABCDEFxy" || !trunc {
+		t.Fatalf("Snapshot 5 = (%q, %v), want (\"ABCDEFxy\", true)", s, trunc)
+	}
+
+	// Advance pos to 6 then write 4 bytes to exercise the wrapped split-copy branch (pos=6..8 + 0..2).
+	if n, err := b.Write([]byte("1234")); err != nil || n != 4 {
+		t.Fatalf("Write 5b = (%d, %v), want (4, nil)", n, err)
+	}
+	if n, err := b.Write([]byte("PQRS")); err != nil || n != 4 {
+		t.Fatalf("Write 5c (split wrap) = (%d, %v), want (4, nil)", n, err)
+	}
+	if s, trunc := b.Snapshot(); s != "1234PQRS" || !trunc {
+		t.Fatalf("Snapshot 5c = (%q, %v), want (\"1234PQRS\", true)", s, trunc)
+	}
+
+	b.Reset()
+	if s, trunc := b.Snapshot(); s != "" || trunc {
+		t.Fatalf("Snapshot after Reset = (%q, %v), want (\"\", false)", s, trunc)
+	}
+
+	// Exact-limit first write into an empty buffer is not truncated; exact-limit write onto non-empty buffer IS truncated.
+	n, err = b.Write([]byte("12345678"))
+	if err != nil || n != 8 {
+		t.Fatalf("Write 6 = (%d, %v), want (8, nil)", n, err)
+	}
+	if s, trunc := b.Snapshot(); s != "12345678" || trunc {
+		t.Fatalf("Snapshot 6 = (%q, %v), want (\"12345678\", false)", s, trunc)
+	}
+	if n, err := b.Write([]byte("abcdefgh")); err != nil || n != 8 {
+		t.Fatalf("Write 7 (exact-limit overwrite) = (%d, %v), want (8, nil)", n, err)
+	}
+	if s, trunc := b.Snapshot(); s != "abcdefgh" || !trunc {
+		t.Fatalf("Snapshot 7 = (%q, %v), want (\"abcdefgh\", true)", s, trunc)
+	}
+
+	// Zero-limit writer still reports full write and marks truncated cleanly.
+	zero := boundedStderr{limit: 0}
+	if n, err := zero.Write([]byte("abc")); err != nil || n != 3 {
+		t.Fatalf("zero-limit Write = (%d, %v), want (3, nil)", n, err)
+	}
+	if s, trunc := zero.Snapshot(); s != "" || !trunc {
+		t.Fatalf("zero-limit Snapshot = (%q, %v), want (\"\", true)", s, trunc)
+	}
+}
+
+func TestFormatStderr(t *testing.T) {
+	tests := []struct {
+		name        string
+		raw         string
+		truncated   bool
+		maxRawBytes int
+		want        string
+	}{
+		{
+			name: "trims trailing newlines and quotes",
+			raw:  "leaf[2]: skipped key\r\n",
+			want: `"leaf[2]: skipped key"`,
+		},
+		{
+			name: "escapes control chars, ANSI sequences, and Unicode bidi overrides",
+			raw:  "leaf[0]: bad\x1b[31m\u202e\nforged line\x00",
+			want: `"leaf[0]: bad\x1b[31m\u202e\nforged line\x00"`,
+		},
+		{
+			name: "preserves newline-only output",
+			raw:  "\n",
+			want: `"\n"`,
+		},
+		{
+			name:      "prepends truncated marker for tail ring",
+			raw:       "partial",
+			truncated: true,
+			want:      `[truncated] "partial"`,
+		},
+		{
+			name:        "caps raw tail before quoting so escapes never split",
+			raw:         "earlier context... leaf[9]: \x1b[31merr",
+			maxRawBytes: 12,
+			want:        `[truncated] "9]: \x1b[31merr"`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := FormatStderr(tc.raw, tc.truncated)
+			if tc.maxRawBytes > 0 {
+				got = FormatStderrCapped(tc.raw, tc.truncated, tc.maxRawBytes)
+			}
+			if got != tc.want {
+				t.Fatalf("FormatStderr(%q, %v, cap=%d) = %q, want %q", tc.raw, tc.truncated, tc.maxRawBytes, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWASMRunner_StderrCaptureAndReset(t *testing.T) {
+	ctx := t.Context()
+	host, err := NewWASMHost(ctx, wasmtest.Bytes(), 1)
+	if err != nil {
+		t.Fatalf("NewWASMHost failed: %v", err)
+	}
+	defer func() { _ = host.Close(ctx) }()
+
+	runner, err := host.NewRunner(ctx)
+	if err != nil {
+		t.Fatalf("NewRunner failed: %v", err)
+	}
+	defer func() { _ = runner.Close(ctx) }()
+
+	// Bundle with normal leaf, full-skip diagnostic leaf, and partial-skip diagnostic leaf.
+	leaves := [][]byte{
+		[]byte("normal_key"),
+		[]byte("\x04skipped invalid SAN"),
+		[]byte("\x04dropped long claim\x04kept_key"),
+	}
+	res, err := runner.MapBundle(ctx, leaves)
+	if err != nil {
+		t.Fatalf("MapBundle failed: %v", err)
+	}
+	if len(res) != 3 || len(res[0]) != 1 || res[0][0].Key != "normal_key" || len(res[1]) != 0 || len(res[2]) != 1 || res[2][0].Key != "kept_key" {
+		t.Fatalf("unexpected MapBundle results: %+v", res)
+	}
+
+	stderrMsg, truncated := runner.LastStderr()
+	wantStderr := "leaf[1]: skipped invalid SAN\nleaf[2]: dropped long claim\n"
+	if stderrMsg != wantStderr || truncated {
+		t.Fatalf("LastStderr() = (%q, %v), want (%q, false)", stderrMsg, truncated, wantStderr)
+	}
+
+	// Next quiet bundle must reset stderr completely (zero cross-bundle bleed).
+	if _, err := runner.MapBundle(ctx, [][]byte{[]byte("quiet_key")}); err != nil {
+		t.Fatalf("quiet MapBundle failed: %v", err)
+	}
+	if got, trunc := runner.LastStderr(); got != "" || trunc {
+		t.Fatalf("LastStderr() after quiet bundle = (%q, %v), want (\"\", false)", got, trunc)
+	}
+}
+
+func TestWASMRunner_StderrBoundedTruncation(t *testing.T) {
+	ctx := t.Context()
+	host, err := NewWASMHost(ctx, wasmtest.Bytes(), 1)
+	if err != nil {
+		t.Fatalf("NewWASMHost failed: %v", err)
+	}
+	defer func() { _ = host.Close(ctx) }()
+
+	runner, err := host.NewRunner(ctx)
+	if err != nil {
+		t.Fatalf("NewRunner failed: %v", err)
+	}
+	defer func() { _ = runner.Close(ctx) }()
+
+	res, err := runner.MapBundle(ctx, [][]byte{[]byte("\x05")})
+	if err != nil {
+		t.Fatalf("MapBundle on 8 KiB stderr flood failed: %v", err)
+	}
+	if len(res) != 1 || len(res[0]) != 1 || res[0][0].Key != "after_flood" {
+		t.Fatalf("unexpected results after stderr flood: %+v", res)
+	}
+	stderrMsg, truncated := runner.LastStderr()
+	if !truncated || len(stderrMsg) != defaultMaxStderrBytes {
+		t.Fatalf("LastStderr() = (len %d, truncated=%v), want (len %d, truncated=true)", len(stderrMsg), truncated, defaultMaxStderrBytes)
+	}
+}
+
+func TestWASMHost_PanicSurfacesStderrInError(t *testing.T) {
+	ctx := t.Context()
+	host, err := NewWASMHost(ctx, wasmtest.Bytes(), 1)
+	if err != nil {
+		t.Fatalf("NewWASMHost failed: %v", err)
+	}
+	defer func() { _ = host.Close(ctx) }()
+
+	_, err = host.MapBundle(ctx, [][]byte{[]byte("\x00trap_leaf")})
+	if !errors.Is(err, ErrWasmHalt) {
+		t.Fatalf("expected ErrWasmHalt, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "injected trap: NUL byte in leaf") {
+		t.Fatalf("expected guest panic message in error, got: %v", err)
+	}
+}
+
+func TestWASMHost_PanicSurvivesPriorStderrFlood(t *testing.T) {
+	ctx := t.Context()
+	host, err := NewWASMHost(ctx, wasmtest.Bytes(), 1)
+	if err != nil {
+		t.Fatalf("NewWASMHost failed: %v", err)
+	}
+	defer func() { _ = host.Close(ctx) }()
+
+	// Leaf 0 floods 8 KiB (>4 KiB cap) to stderr; leaf 1 panics.
+	// The tail ring buffer must retain the trailing panic message instead of dropping it.
+	_, err = host.MapBundle(ctx, [][]byte{
+		[]byte("\x05"),
+		[]byte("\x00trap_after_flood"),
+	})
+	if !errors.Is(err, ErrWasmHalt) {
+		t.Fatalf("expected ErrWasmHalt, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "injected trap: NUL byte in leaf") {
+		t.Fatalf("expected guest panic message to survive prior stderr flood, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "[truncated]") {
+		t.Fatalf("expected [truncated] marker after stderr flood, got: %v", err)
+	}
+}
+
+func TestWASMHost_MalformedOutputSurfacesStderrInError(t *testing.T) {
+	ctx := t.Context()
+	host, err := NewWASMHost(ctx, wasmtest.Bytes(), 1)
+	if err != nil {
+		t.Fatalf("NewWASMHost failed: %v", err)
+	}
+	defer func() { _ = host.Close(ctx) }()
+
+	// Logs via sdk.Log then emits an invalid non-canonical key containing 0x01.
+	_, err = host.MapBundle(ctx, [][]byte{[]byte("\x04about to emit invalid key\x04\x01malformed")})
+	if !errors.Is(err, ErrMalformedOutput) {
+		t.Fatalf("expected ErrMalformedOutput, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "leaf[0]: about to emit invalid key") {
+		t.Fatalf("expected guest stderr in ErrMalformedOutput, got: %v", err)
+	}
+}
+
+func BenchmarkWASMRunner_MapBundle_QuietStderr(b *testing.B) {
+	ctx := b.Context()
+	host, err := NewWASMHost(ctx, wasmtest.Bytes(), 1)
+	if err != nil {
+		b.Fatalf("NewWASMHost failed: %v", err)
+	}
+	defer func() { _ = host.Close(ctx) }()
+
+	runner, err := host.NewRunner(ctx)
+	if err != nil {
+		b.Fatalf("NewRunner failed: %v", err)
+	}
+	defer func() { _ = runner.Close(ctx) }()
+
+	leaves := make([][]byte, 256)
+	for i := range leaves {
+		leaves[i] = []byte("example_key")
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := runner.MapBundle(ctx, leaves); err != nil {
+			b.Fatalf("MapBundle failed: %v", err)
+		}
+		if msg, _ := runner.LastStderr(); msg != "" {
+			b.Fatalf("unexpected stderr: %q", msg)
+		}
+	}
+}
+
+func BenchmarkWASMRunner_MapBundle_WithStderr(b *testing.B) {
+	ctx := b.Context()
+	host, err := NewWASMHost(ctx, wasmtest.Bytes(), 1)
+	if err != nil {
+		b.Fatalf("NewWASMHost failed: %v", err)
+	}
+	defer func() { _ = host.Close(ctx) }()
+
+	runner, err := host.NewRunner(ctx)
+	if err != nil {
+		b.Fatalf("NewRunner failed: %v", err)
+	}
+	defer func() { _ = runner.Close(ctx) }()
+
+	leaves := make([][]byte, 256)
+	for i := range leaves {
+		leaves[i] = []byte("example_key")
+	}
+	leaves[10] = []byte("\x04skipped invalid field")
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := runner.MapBundle(ctx, leaves); err != nil {
+			b.Fatalf("MapBundle failed: %v", err)
+		}
+		if msg, _ := runner.LastStderr(); msg == "" {
+			b.Fatal("expected non-empty stderr")
 		}
 	}
 }
