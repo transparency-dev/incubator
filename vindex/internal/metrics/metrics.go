@@ -187,6 +187,21 @@ var (
 		Name: "vindex_auditor_halted",
 		Help: "Current auditor halt status (0 = running / healthy, 1 = permanently halted due to root mismatch, log violation, or deterministic WASM fault).",
 	})
+
+	AuditorLastProgressTimestamp = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "vindex_auditor_last_progress_timestamp_seconds",
+		Help: "Unix timestamp of the last auditor forward progress (committed backfill slab, Phase 2 treehash shard, verified Output Log leaf, or completed audit pass); 0 until first progress.",
+	})
+
+	AuditorPollErrorsTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "vindex_auditor_poll_errors_total",
+		Help: "Cumulative number of transient (non-halting) audit pass errors (e.g., network or upstream HTTP failures).",
+	})
+
+	AuditorOutputLag = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "vindex_auditor_output_lag",
+		Help: "Difference between the latest verified Output Log checkpoint size and the highest audited Output Log leaf.",
+	})
 )
 
 // RecordAuditorRootMismatch records a root hash mismatch event by incrementing

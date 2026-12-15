@@ -1,0 +1,79 @@
+groups:
+  - name: vindex_auditor
+    rules:
+      # Critical integrity failures: alert immediately without double-paging.
+      - alert: VIndexAuditorRootMismatch
+        expr: vindex_auditor_root_mismatch > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "MPT root mismatch detected on {{ $labels.index }}"
+          description: "vindex-auditor halted and froze Pebble state for {{ $labels.index }}. Inspect GET /readyz for forensic root diagnostics."
+
+      - alert: VIndexAuditorHalted
+        expr: vindex_auditor_halted > 0 and vindex_auditor_root_mismatch == 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "vindex-auditor permanently halted on {{ $labels.index }}"
+          description: "Auditor halted due to a log consistency violation, origin/from drift, or deterministic WASM fault. Inspect container logs and GET /readyz."
+
+      # Liveness and progress alerts: detect wedged loops, stuck backfills, crash-loops, or unreachable upstreams.
+      # vindex_auditor_last_progress_timestamp_seconds starts at 0 until first real progress.
+      # Before first progress, gate on process_start_time_seconds so cold start and steady state
+      # share the same 12m window (10m elapsed + 2m for:). Crash-loops are caught by
+      # VIndexAuditorCrashLoop and VIndexAuditorTargetDown.
+      - alert: VIndexAuditorStalled
+        expr: >-
+          (
+            ((time() - vindex_auditor_last_progress_timestamp_seconds) > 600 and vindex_auditor_last_progress_timestamp_seconds > 0)
+            or
+            ((time() - process_start_time_seconds{job="vindex-auditor"}) > 600 and vindex_auditor_last_progress_timestamp_seconds == 0)
+          )
+          and vindex_auditor_halted == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "vindex-auditor making no progress on {{ $labels.index }}"
+          description: "No poll completion, verified leaf, backfill slab, or Phase 2 shard progress recorded for {{ $labels.index }} for {{ $value | humanizeDuration }}."
+
+      - alert: VIndexAuditorCrashLoop
+        expr: changes(process_start_time_seconds{job="vindex-auditor"}[30m]) >= 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "vindex-auditor crash-looping on {{ $labels.index }}"
+          description: "vindex-auditor restarted at least 3 times in 30 minutes on {{ $labels.index }} (check OOM kills or runtime panics; fast startup failures trigger VIndexAuditorTargetDown)."
+
+      - alert: VIndexAuditorPollErrors
+        expr: increase(vindex_auditor_poll_errors_total[10m]) >= 5 and vindex_auditor_halted == 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sustained upstream poll errors on {{ $labels.index }}"
+          description: "vindex-auditor hit {{ printf \"%.0f\" $value }} transient poll errors in 10 minutes on {{ $labels.index }} (upstream unreachable, HTTP 5xx, or transit corruption)."
+
+      - alert: VIndexAuditorTargetDown
+        expr: up{job="vindex-auditor"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "vindex-auditor process down for {{ $labels.index }}"
+          description: "Prometheus cannot scrape {{ $labels.index }} (:9090) for 5 minutes."
+
+      # Lag alert: gated on vindex_output_tree_size > 0 and non-decreasing lag (deriv >= 0)
+      # to avoid false alarms during initial Genesis Backfill or active post-backfill catch-up.
+      - alert: VIndexAuditorOutputLag
+        expr: vindex_auditor_output_lag > 100 and vindex_output_tree_size > 0 and vindex_auditor_halted == 0 and deriv(vindex_auditor_output_lag[15m]) >= 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "vindex-auditor lagging behind Output Log on {{ $labels.index }}"
+          description: "{{ printf \"%.0f\" $value }} published Output Log leaves remain unaudited on {{ $labels.index }} and lag is not draining."

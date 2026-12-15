@@ -30,6 +30,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -78,13 +79,14 @@ func testBatchRootHashes(hashes [][sha256.Size]byte) [sha256.Size]byte {
 
 // memoryLog implements logSource (ingest.TileFetcher + ConsistencyProof) for both Input Log and Output Log in unit tests.
 type memoryLog struct {
-	mu           sync.Mutex
-	origin       string
-	signer       note.Signer
-	leaves       [][]byte
-	fetched      []uint64
-	overrideCP   []byte
-	corruptTiles bool
+	mu            sync.Mutex
+	origin        string
+	signer        note.Signer
+	leaves        [][]byte
+	fetched       []uint64
+	overrideCP    []byte
+	checkpointErr error
+	corruptTiles  bool
 }
 
 func (l *memoryLog) Append(leaves ...[]byte) uint64 {
@@ -114,6 +116,11 @@ func (l *memoryLog) SignCheckpoint(size uint64) (*log.Checkpoint, []byte) {
 
 func (l *memoryLog) Checkpoint(_ context.Context) (*ingest.Checkpoint, error) {
 	l.mu.Lock()
+	if l.checkpointErr != nil {
+		err := l.checkpointErr
+		l.mu.Unlock()
+		return nil, err
+	}
 	raw := l.overrideCP
 	size := uint64(len(l.leaves))
 	var root [sha256.Size]byte
@@ -205,6 +212,30 @@ func (l *memoryLog) FetchedLeaves() []uint64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return slices.Clone(l.fetched)
+}
+
+type compactRangeMemoryLog struct {
+	*memoryLog
+	failProofAtSmaller uint64
+}
+
+func (c *compactRangeMemoryLog) SetSkipTileAuth(bool) {}
+
+func (c *compactRangeMemoryLog) CompactRangeAt(_ context.Context, size, _ uint64, _ [sha256.Size]byte) ([][sha256.Size]byte, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cr := &inputCompactRange{}
+	for _, leaf := range c.leaves[:size] {
+		cr.appendHash(wire.LeafHash(leaf))
+	}
+	return cr.hashes, nil
+}
+
+func (c *compactRangeMemoryLog) ConsistencyProof(ctx context.Context, smaller, larger uint64) ([][]byte, error) {
+	if c.failProofAtSmaller > 0 && smaller == c.failProofAtSmaller {
+		return nil, fmt.Errorf("simulated transient consistency proof failure at size %d", smaller)
+	}
+	return c.memoryLog.ConsistencyProof(ctx, smaller, larger)
 }
 
 func computeExpectedMPTRoot(t *testing.T, leaves [][]byte, from uint64, host *wasmhost.WASMHost) [sha256.Size]byte {
@@ -1000,5 +1031,217 @@ func TestAuditor_AdminHandlerAndRunLoop(t *testing.T) {
 	var diag map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &diag); err != nil || diag["status"] != "degraded" || diag["committed_root"] != fmt.Sprintf("%x", forgedRoot) {
 		t.Fatalf("unexpected /readyz JSON %q (err=%v)", rec.Body.String(), err)
+	}
+}
+
+func TestAuditor_LivenessErrorAndRestartHydrationMetrics(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+	dbDir := t.TempDir()
+
+	h.inLog.AppendFormat("metric-leaf-", 5)
+	h.commitHonestState(t, 5, 0)
+
+	cfg := h.baseConfig()
+	cfg.DBPath = dbDir
+
+	v, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	defer func() { _ = v.Close() }()
+
+	// 0. New() leaves progress timestamp at 0 so crash-loops are never masked.
+	if got := testutil.ToFloat64(metrics.AuditorLastProgressTimestamp); got != 0 {
+		t.Fatalf("initial last progress timestamp = %v, want 0", got)
+	}
+
+	beforeErrors := testutil.ToFloat64(metrics.AuditorPollErrorsTotal)
+
+	// 1. Transient output checkpoint fetch failures increment poll errors without halting.
+	h.outLog.mu.Lock()
+	h.outLog.checkpointErr = errors.New("upstream 503")
+	h.outLog.mu.Unlock()
+
+	for i := 1; i <= 2; i++ {
+		if err := v.VerifyOnce(ctx); err == nil {
+			t.Fatalf("pass %d: expected transient error, got nil", i)
+		}
+		if got := testutil.ToFloat64(metrics.AuditorHalted); got != 0 {
+			t.Fatalf("transient error must not halt auditor: halted=%v", got)
+		}
+		if got := testutil.ToFloat64(metrics.AuditorLastProgressTimestamp); got != 0 {
+			t.Fatalf("failed pass must not advance progress timestamp: got %v, want 0", got)
+		}
+	}
+	if got := testutil.ToFloat64(metrics.AuditorPollErrorsTotal); got != beforeErrors+2 {
+		t.Fatalf("poll errors total = %v, want %v", got, beforeErrors+2)
+	}
+
+	// 2. Recovery advances progress timestamp and updates tree/lag metrics.
+	h.outLog.mu.Lock()
+	h.outLog.checkpointErr = nil
+	h.outLog.mu.Unlock()
+
+	if err := v.VerifyOnce(ctx); err != nil {
+		t.Fatalf("recovery VerifyOnce failed: %v", err)
+	}
+	if got := testutil.ToFloat64(metrics.AuditorLastProgressTimestamp); got <= 0 {
+		t.Fatalf("last progress timestamp = %v, want > 0", got)
+	}
+	if got := testutil.ToFloat64(metrics.AuditorOutputLag); got != 0 {
+		t.Fatalf("output lag = %v, want 0", got)
+	}
+	if got := testutil.ToFloat64(metrics.InputTreeSize); got != 5 {
+		t.Fatalf("input tree size = %v, want 5", got)
+	}
+
+	// 3. Idle Output Log poll does NOT fetch Input Log checkpoint (CDN-regression safe)
+	// and still succeeds and updates progress timestamp.
+	h.inLog.mu.Lock()
+	h.inLog.checkpointErr = errors.New("idle poll must not query input log")
+	h.inLog.mu.Unlock()
+
+	if err := v.VerifyOnce(ctx); err != nil {
+		t.Fatalf("idle VerifyOnce failed (should not hit input log): %v", err)
+	}
+	h.inLog.mu.Lock()
+	h.inLog.checkpointErr = nil
+	h.inLog.mu.Unlock()
+
+	// 4. Warm restart hydrates persisted OutputLag and mid-Phase-1 KVCommittedSize.
+	// Simulate persisted higher output checkpoint (size 4 vs verified 1) and partial KV progress (size 9).
+	// Append 3 more leaves to outLog so checkpoint size=4 is valid and signed.
+	h.inLog.AppendFormat("warm-leaf-", 6)
+	h.commitHonestState(t, 7, 0)
+	h.commitHonestState(t, 9, 0)
+	h.commitHonestState(t, 11, 0)
+	_, signedOut4 := h.outLog.SignCheckpoint(4)
+	if err := v.store.SetMetadata(keyVerifierLastOutCP, signedOut4); err != nil {
+		t.Fatalf("SetMetadata(lastOutCP) failed: %v", err)
+	}
+	var kvBuf [8]byte
+	binary.BigEndian.PutUint64(kvBuf[:], 9)
+	if err := v.store.SetMetadata(keyVerifierKVSize, kvBuf[:]); err != nil {
+		t.Fatalf("SetMetadata(kvSize) failed: %v", err)
+	}
+	if err := v.Close(); err != nil {
+		t.Fatalf("v.Close failed: %v", err)
+	}
+
+	v2, err := New(cfg)
+	if err != nil {
+		t.Fatalf("warm restart New failed: %v", err)
+	}
+	defer func() { _ = v2.Close() }()
+	if got := testutil.ToFloat64(metrics.AuditorOutputLag); got != 3 {
+		t.Fatalf("hydrated AuditorOutputLag = %v, want 3", got)
+	}
+	if got := testutil.ToFloat64(metrics.KVCommittedSize); got != 9 {
+		t.Fatalf("hydrated KVCommittedSize = %v, want 9", got)
+	}
+	if v2.lastStreamedLeafIdx != 9 {
+		t.Fatalf("hydrated lastStreamedLeafIdx = %d, want 9", v2.lastStreamedLeafIdx)
+	}
+	if got := testutil.ToFloat64(metrics.AuditorLastProgressTimestamp); got != 0 {
+		t.Fatalf("warm restart last progress timestamp = %v, want 0 until real progress", got)
+	}
+
+	// Verify Phase 2 rebuild invokes onProgress on both single-worker and multi-shard paths
+	// regardless of host GOMAXPROCS.
+	var rebuildTicks atomic.Int64
+	v2.store.onProgress = func() { rebuildTicks.Add(1) }
+	if _, _, _, err := v2.store.rebuildTopTreeWithWorkers(ctx, 1); err != nil {
+		t.Fatalf("single-worker rebuildTopTreeWithWorkers failed: %v", err)
+	}
+	if got := rebuildTicks.Load(); got == 0 {
+		t.Fatalf("expected single-worker rebuildTopTreeWithWorkers to invoke onProgress, got 0")
+	}
+
+	keys := make(map[string][]uint64, 100)
+	for i := range 100 {
+		keys[fmt.Sprintf("com.shard-%03d.", i)] = []uint64{uint64(i)}
+	}
+	v2.store.maxBucketKeys = 4
+	if err := v2.store.IngestKeysBulk(ctx, keys, 100, 100, keyVerifierKVSize, nil); err != nil {
+		t.Fatalf("IngestKeysBulk failed: %v", err)
+	}
+	rebuildTicks.Store(0)
+	if _, _, _, err := v2.store.rebuildTopTreeWithWorkers(ctx, 2); err != nil {
+		t.Fatalf("multi-shard rebuildTopTreeWithWorkers failed: %v", err)
+	}
+	if got := rebuildTicks.Load(); got < 2 {
+		t.Fatalf("expected multi-shard rebuildTopTreeWithWorkers to invoke onProgress across shards, got %d", got)
+	}
+
+	// 4b. Repeated failed StreamBatches retries over the same leaf range must NOT refresh
+	// AuditorLastProgressTimestamp once lastStreamedLeafIdx has reached that range.
+	hRetry := newTestHarness(t)
+	hRetry.inLog.AppendFormat("retry-init-", 5)
+	hRetry.commitHonestState(t, 5, 0)
+	crIn := &compactRangeMemoryLog{memoryLog: hRetry.inLog}
+	retryCfg := Config{
+		OutputLogURL:    "https://out.example",
+		OutputLogPolicy: hRetry.outPolicy,
+		InputLogURL:     "https://in.example",
+		InputLogPolicy:  hRetry.inPolicy,
+		WASMHost:        hRetry.wasmHost,
+		DBPath:          filepath.Join(t.TempDir(), "auditor-retry.db"),
+		outputFetcher:   hRetry.outLog,
+		inputFetcher:    crIn,
+	}
+	vRetry, err := New(retryCfg)
+	if err != nil {
+		t.Fatalf("vRetry New failed: %v", err)
+	}
+	defer func() { _ = vRetry.Close() }()
+	if err := vRetry.VerifyOnce(ctx); err != nil {
+		t.Fatalf("vRetry initial VerifyOnce failed: %v", err)
+	}
+	// Exceed auditSmallStepMaxInput (256) so verifyLeaf uses StreamBatches rather than prefetch small-step,
+	// and advance input log past targetInputSize so authenticateStreamedInputRoot invokes ConsistencyProof.
+	hRetry.inLog.AppendFormat("retry-big-", 275)
+	hRetry.commitHonestState(t, 275, 0)
+	crIn.failProofAtSmaller = 275
+	metrics.AuditorLastProgressTimestamp.Set(0)
+	if err := vRetry.VerifyOnce(ctx); err == nil {
+		t.Fatalf("expected first failing streaming pass to return error")
+	}
+	if vRetry.lastStreamedLeafIdx != 275 {
+		t.Fatalf("first failing pass lastStreamedLeafIdx = %d, want 275", vRetry.lastStreamedLeafIdx)
+	}
+	if got := testutil.ToFloat64(metrics.AuditorLastProgressTimestamp); got <= 0 {
+		t.Fatalf("first streaming pass should advance progress timestamp: got %v, want > 0", got)
+	}
+	// Second retry over the identical range [5, 275) must NOT refresh AuditorLastProgressTimestamp.
+	metrics.AuditorLastProgressTimestamp.Set(0)
+	if err := vRetry.VerifyOnce(ctx); err == nil {
+		t.Fatalf("expected second failing streaming pass to return error")
+	}
+	if got := testutil.ToFloat64(metrics.AuditorLastProgressTimestamp); got != 0 {
+		t.Fatalf("repeated failed streaming retry must not advance progress timestamp: got %v, want 0", got)
+	}
+
+	// 5. Permanent halt does not increment transient poll error metrics.
+	h2 := newTestHarness(t)
+	h2.inLog.AppendFormat("halt-leaf-", 5)
+	h2.commitHonestState(t, 5, 0)
+	v3 := h2.newVerifier(t)
+	if err := v3.VerifyOnce(ctx); err != nil {
+		t.Fatalf("v3 initial VerifyOnce failed: %v", err)
+	}
+	errsBeforeHalt := testutil.ToFloat64(metrics.AuditorPollErrorsTotal)
+	h2.inLog.AppendFormat("halt-more-", 5)
+	forgedRoot := sha256.Sum256([]byte("forged-metrics-root"))
+	cp10, _ := h2.inLog.SignCheckpoint(10)
+	h2.outLog.Append(wire.FormatOutputLogLeafFull(forgedRoot, 0, cp10))
+	if err := v3.VerifyOnce(ctx); !errors.Is(err, ErrRootMismatch) {
+		t.Fatalf("VerifyOnce = %v, want ErrRootMismatch", err)
+	}
+	if got := testutil.ToFloat64(metrics.AuditorHalted); got != 1 {
+		t.Fatalf("halted = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(metrics.AuditorPollErrorsTotal); got != errsBeforeHalt {
+		t.Fatalf("permanent halt incremented transient poll errors: got %v, want %v", got, errsBeforeHalt)
 	}
 }
