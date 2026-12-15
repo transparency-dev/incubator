@@ -1,0 +1,28 @@
+# GCP Managed Service for Prometheus (GMP) Compose override.
+# Usage:
+#   GCP_PROJECT_ID=my-project GCP_LOCATION=us-central1-a \
+#     docker compose -f deploy/auditor/docker-compose.yml -f deploy/auditor/docker-compose.gcp.yml up -d --build
+#
+# Scrapes all auditor containers over the compose network and exports filtered
+# metrics directly to Google Cloud Monitoring via GCE VM ADC
+# (requires roles/monitoring.metricWriter on the VM service account).
+services:
+  gmp-collector:
+    image: gke.gcr.io/prometheus-engine/prometheus:v3.13.0-gmp.5-gke.1@sha256:4f9d3e23083d64db94f829ab79d51bcfa9e20075baad7b89b6e6c408d0fa040c
+    restart: unless-stopped
+    mem_limit: 512m
+    volumes:
+      - ./prometheus-gmp.yml:/etc/prometheus/prometheus.yml:ro
+      - ./targets.yml:/etc/prometheus/targets.yml:ro
+      - gmp_data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=24h"
+      - "--export.compression=gzip"
+      - "--export.label.project-id=${GCP_PROJECT_ID:?GCP_PROJECT_ID is required}"
+      - "--export.label.location=${GCP_LOCATION:?GCP_LOCATION is required}"
+      - "--export.label.cluster=${GCP_CLUSTER:-vindex-auditor}"
+
+volumes:
+  gmp_data:

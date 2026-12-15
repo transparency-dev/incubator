@@ -258,6 +258,7 @@ type Verifier struct {
 	useInputCR           bool
 	inputCRSource        compactRangeSource
 	inputCR              *inputCompactRange
+	lastStreamedLeafIdx  uint64
 
 	stateMu            sync.RWMutex
 	isHalted           bool
@@ -515,8 +516,31 @@ func New(cfg Config) (*Verifier, error) {
 		v.pipeline.SetComputeLeafHashes(true)
 	}
 
+	recordAuditorProgress := func() {
+		metrics.AuditorLastProgressTimestamp.Set(float64(time.Now().Unix()))
+	}
+	v.store.onProgress = recordAuditorProgress
+
+	kvCommitted := v.verifiedInputSize
+	if kvSz, kvErr := v.store.GetUint64(keyVerifierKVSize); kvErr != nil {
+		return failInit(fmt.Errorf("failed to read persisted kv size metadata: %w", kvErr))
+	} else if kvSz > kvCommitted {
+		kvCommitted = kvSz
+	}
+	v.lastStreamedLeafIdx = kvCommitted
+
 	metrics.ResetAuditorRootMismatch()
 	metrics.ResetAuditorHalted()
+	metrics.AuditorLastProgressTimestamp.Set(0)
+	if v.verifiedOutputCPSize >= v.verifiedOutputSize {
+		metrics.AuditorOutputLag.Set(float64(v.verifiedOutputCPSize - v.verifiedOutputSize))
+	} else {
+		metrics.AuditorOutputLag.Set(0)
+	}
+	metrics.OutputTreeSize.Set(float64(v.verifiedOutputSize))
+	metrics.ServingTreeSize.Set(float64(v.verifiedInputSize))
+	metrics.KVCommittedSize.Set(float64(kvCommitted))
+	metrics.InputTreeSize.Set(float64(v.verifiedInputCPSize))
 	return v, nil
 }
 
@@ -797,7 +821,7 @@ func (v *Verifier) verifyLeafMetadata(leafIdx uint64, outLeaf *wire.OutputLogLea
 }
 
 // VerifyOnce executes a single audit pass over newly published OutputLog leaves.
-func (v *Verifier) VerifyOnce(ctx context.Context) error {
+func (v *Verifier) VerifyOnce(ctx context.Context) (retErr error) {
 	if err := v.haltError(); err != nil {
 		return fmt.Errorf("auditor halted: %w", err)
 	}
@@ -811,6 +835,20 @@ func (v *Verifier) VerifyOnce(ctx context.Context) error {
 	if err := v.haltError(); err != nil {
 		return fmt.Errorf("auditor halted: %w", err)
 	}
+	defer func() {
+		if retErr == nil {
+			metrics.AuditorLastProgressTimestamp.Set(float64(time.Now().Unix()))
+			if v.verifiedOutputCPSize >= v.verifiedOutputSize {
+				metrics.AuditorOutputLag.Set(float64(v.verifiedOutputCPSize - v.verifiedOutputSize))
+			} else {
+				metrics.AuditorOutputLag.Set(0)
+			}
+			return
+		}
+		if ctx.Err() == nil && v.haltError() == nil && !errors.Is(retErr, ErrRootMismatch) {
+			metrics.AuditorPollErrorsTotal.Inc()
+		}
+	}()
 
 	outFetchCP, err := v.outputFetcher.Checkpoint(ctx)
 	if err != nil {
@@ -841,6 +879,9 @@ func (v *Verifier) VerifyOnce(ctx context.Context) error {
 		}
 		v.verifiedOutputCPSize = outCP.Size
 		v.verifiedOutputCPHash = outHash
+	}
+	if outCP.Size >= v.verifiedOutputSize {
+		metrics.AuditorOutputLag.Set(float64(outCP.Size - v.verifiedOutputSize))
 	}
 
 	if outCP.Size == v.verifiedOutputSize {
@@ -1219,6 +1260,10 @@ func (v *Verifier) verifyLeaf(
 				} else {
 					merged.Merge(batch)
 				}
+				if batch.EndLeafIdx > v.lastStreamedLeafIdx {
+					v.lastStreamedLeafIdx = batch.EndLeafIdx
+					metrics.AuditorLastProgressTimestamp.Set(float64(time.Now().Unix()))
+				}
 			}
 			if err := <-errChan; err != nil {
 				if ctx.Err() == nil && isFatalWASMError(err) {
@@ -1399,10 +1444,14 @@ func (v *Verifier) verifyGenesisBackfillLeaf(
 				workingCR = nextCR
 			}
 			lastCommittedSlabEnd = slabEnd
-			metrics.KVCommittedSize.Set(float64(slabEnd))
-			if latestInCP != nil && latestInCP.Size >= slabEnd {
-				metrics.IndexingLag.Set(float64(latestInCP.Size - slabEnd))
+			if slabEnd > v.lastStreamedLeafIdx {
+				v.lastStreamedLeafIdx = slabEnd
 			}
+			metrics.KVCommittedSize.Set(float64(slabEnd))
+			if latestInCP != nil {
+				metrics.InputTreeSize.Set(float64(latestInCP.Size))
+			}
+			metrics.AuditorLastProgressTimestamp.Set(float64(time.Now().Unix()))
 			pending = nil
 			if time.Since(lastGenesisLog) >= auditProgressInterval {
 				elapsed := time.Since(genesisStart).Seconds()
@@ -1540,6 +1589,9 @@ func (v *Verifier) commitInMemoryWatermarks(
 	if inputCR != nil {
 		v.inputCR = inputCR
 	}
+	if targetInputSize > v.lastStreamedLeafIdx {
+		v.lastStreamedLeafIdx = targetInputSize
+	}
 
 	v.stateMu.Lock()
 	v.verifiedInputSize = targetInputSize
@@ -1554,11 +1606,15 @@ func (v *Verifier) updateMetrics(nextOutputSize, targetInputSize uint64, latestI
 	metrics.OutputTreeSize.Set(float64(nextOutputSize))
 	metrics.ServingTreeSize.Set(float64(targetInputSize))
 	metrics.KVCommittedSize.Set(float64(targetInputSize))
-	if latestInCP != nil && latestInCP.Size >= targetInputSize {
-		metrics.IndexingLag.Set(float64(latestInCP.Size - targetInputSize))
+	if v.verifiedOutputCPSize >= nextOutputSize {
+		metrics.AuditorOutputLag.Set(float64(v.verifiedOutputCPSize - nextOutputSize))
 	} else {
-		metrics.IndexingLag.Set(0)
+		metrics.AuditorOutputLag.Set(0)
 	}
+	if latestInCP != nil {
+		metrics.InputTreeSize.Set(float64(latestInCP.Size))
+	}
+	metrics.AuditorLastProgressTimestamp.Set(float64(time.Now().Unix()))
 }
 
 // MetricsAddr returns the bound operational TCP address once Run has opened MetricsAddr.

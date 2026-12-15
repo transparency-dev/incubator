@@ -1,0 +1,13 @@
+# Single source of truth for audited targets, shared by local Prometheus and GMP.
+- targets: ["auditor-sumdb:9090"]
+  labels:
+    index: "vindex-mhutchinson-sumdb"
+    ecosystem: "sumdb"
+- targets: ["auditor-mtcs-dev-ca2:9090"]
+  labels:
+    index: "vindex-mhutchinson-mtcs-dev-ca2"
+    ecosystem: "mtc"
+- targets: ["auditor-digicert-ca1:9090"]
+  labels:
+    index: "vindex-mhutchinson-digicert-ca1"
+    ecosystem: "mtc"

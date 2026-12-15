@@ -148,4 +148,18 @@ func TestMetrics_RegistrationAndMutation(t *testing.T) {
 		t.Fatalf("AuditorHalted after SetAuditorHalted(1) = %v, want 1", v)
 	}
 	ResetAuditorHalted()
+
+	AuditorLastProgressTimestamp.Set(1700000000)
+	if v := testutil.ToFloat64(AuditorLastProgressTimestamp); v != 1700000000 {
+		t.Fatalf("AuditorLastProgressTimestamp = %v, want 1700000000", v)
+	}
+	beforePollErrors := testutil.ToFloat64(AuditorPollErrorsTotal)
+	AuditorPollErrorsTotal.Inc()
+	if v := testutil.ToFloat64(AuditorPollErrorsTotal); v != beforePollErrors+1 {
+		t.Fatalf("AuditorPollErrorsTotal = %v, want %v", v, beforePollErrors+1)
+	}
+	AuditorOutputLag.Set(12)
+	if v := testutil.ToFloat64(AuditorOutputLag); v != 12 {
+		t.Fatalf("AuditorOutputLag = %v, want 12", v)
+	}
 }

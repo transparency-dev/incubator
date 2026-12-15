@@ -1,0 +1,18 @@
+# Scrape configuration for Google Cloud Managed Service for Prometheus (GMP).
+# Alert evaluation runs server-side in Cloud Monitoring via PromQL alert policies.
+# metric_relabel_configs drops unused vindexd histograms and Go runtime series
+# so Cloud Monitoring only ingests active auditor and process health signals.
+global:
+  scrape_interval: 30s
+  metric_name_validation_scheme: legacy
+  metric_name_escaping_scheme: underscores
+
+scrape_configs:
+  - job_name: "vindex-auditor"
+    file_sd_configs:
+      - files:
+          - /etc/prometheus/targets.yml
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: "^(vindex_auditor_.*|vindex_(input|output|serving)_tree_size|vindex_kv_committed_size|vindex_leaves_(downloaded|mapped|without_keys)_total|vindex_map_stderr_bundles_total|vindex_input_fetch_errors_total|process_start_time_seconds|process_resident_memory_bytes)$"
+        action: keep

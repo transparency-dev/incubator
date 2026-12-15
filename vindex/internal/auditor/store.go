@@ -93,10 +93,11 @@ func (c *valueLogCR) valueRoot() [sha256.Size]byte {
 }
 
 // Key record wire format:
-//   [0:8]   lastIdx     (uint64 BE)
-//   [8:16]  count       (uint64 BE)
-//   [16:48] mptLeafHash (32 bytes)
-//   [48:]   hashes      (32 * popcount(count) bytes)
+//
+//	[0:8]   lastIdx     (uint64 BE)
+//	[8:16]  count       (uint64 BE)
+//	[16:48] mptLeafHash (32 bytes)
+//	[48:]   hashes      (32 * popcount(count) bytes)
 func marshalKeyRecord(cr *valueLogCR, leafHash [sha256.Size]byte) []byte {
 	buf := make([]byte, 48+len(cr.hashes)*sha256.Size)
 	binary.BigEndian.PutUint64(buf[0:8], cr.lastIdx)
@@ -245,6 +246,7 @@ type auditorStore struct {
 	db            *pebble.DB
 	cache         *pebble.Cache
 	maxBucketKeys int
+	onProgress    func()
 	root          *trieNode
 
 	// Two-generational hot-key cache for Value Log compact ranges.
@@ -596,12 +598,12 @@ type bucketResult struct {
 }
 
 type stagedAuditCommit struct {
-	store          *auditorStore
-	batch          *pebble.Batch
-	candidateRoot  [sha256.Size]byte
-	bucketResults  []bucketResult
-	stagedHotKeys  map[string]*valueLogCR
-	closed         bool
+	store         *auditorStore
+	batch         *pebble.Batch
+	candidateRoot [sha256.Size]byte
+	bucketResults []bucketResult
+	stagedHotKeys map[string]*valueLogCR
+	closed        bool
 }
 
 func (c *stagedAuditCommit) Close() error {
@@ -1089,6 +1091,9 @@ func (s *auditorStore) rebuildTopTreeWithWorkers(ctx context.Context, numWorkers
 		if err != nil {
 			return [sha256.Size]byte{}, nil, nil, err
 		}
+		if s.onProgress != nil {
+			s.onProgress()
+		}
 		if newRoot.empty {
 			return emptyMPTHash, newRoot, allLeaves, nil
 		}
@@ -1108,6 +1113,9 @@ func (s *auditorStore) rebuildTopTreeWithWorkers(ctx context.Context, numWorkers
 		newRoot, allLeaves, err := s.buildShardSubtree(ctx, snap, bitPrefix{depth: 0})
 		if err != nil {
 			return [sha256.Size]byte{}, nil, nil, err
+		}
+		if s.onProgress != nil {
+			s.onProgress()
 		}
 		if newRoot.empty {
 			return emptyMPTHash, newRoot, allLeaves, nil
@@ -1155,6 +1163,9 @@ func (s *auditorStore) rebuildTopTreeWithWorkers(ctx context.Context, numWorkers
 					return err
 				}
 				results[shardIdx] = shardResult{root: subRoot, leaves: subLeaves}
+				if s.onProgress != nil {
+					s.onProgress()
+				}
 			}
 			return nil
 		})
@@ -1437,6 +1448,7 @@ func (s *auditorStore) buildShardSubtree(ctx context.Context, snap *pebble.Snaps
 	hasCur := iter.First()
 	var peekItem keyLeafPair
 	hasPeek := false
+	var scanned uint64
 	nextItem := func() (keyLeafPair, bool, error) {
 		if hasPeek {
 			hasPeek = false
@@ -1444,6 +1456,10 @@ func (s *auditorStore) buildShardSubtree(ctx context.Context, snap *pebble.Snaps
 		}
 		if !hasCur {
 			return keyLeafPair{}, false, iter.Error()
+		}
+		scanned++
+		if scanned&(1<<16-1) == 0 && s.onProgress != nil {
+			s.onProgress()
 		}
 		kBytes := iter.Key()[1:]
 		val := iter.Value()
