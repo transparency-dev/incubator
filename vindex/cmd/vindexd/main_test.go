@@ -110,6 +110,28 @@ func TestVindexd_FlagValidation(t *testing.T) {
 	const wasm = "unused.wasm"
 	skey, _ := newTestSignerKey(t, "test.out")
 
+	goodPolicy := filepath.Join(tmpDir, "good.policy")
+	if err := os.WriteFile(goodPolicy, []byte("allow [a-z]+\\.\n"), 0o644); err != nil {
+		t.Fatalf("failed to write prefix policy: %v", err)
+	}
+	badPolicy := filepath.Join(tmpDir, "bad.policy")
+	if err := os.WriteFile(badPolicy, []byte("allow [a-z]+\\.\ndeny [a-z\n"), 0o644); err != nil {
+		t.Fatalf("failed to write prefix policy: %v", err)
+	}
+	// validArgsWith returns arguments that pass every other check, followed by extra, so that
+	// run reaches prefix policy parsing.
+	validArgsWith := func(extra ...string) []string {
+		return append([]string{
+			"--db_path", filepath.Join(tmpDir, "d"),
+			"--mpt_dir", filepath.Join(tmpDir, "m"),
+			"--wasm_path", wasm,
+			"--output_log_dir", filepath.Join(tmpDir, "o"),
+			"--output_log_signer_key", skey,
+			"--input_log_url", "http://127.0.0.1:1",
+			"--insecure_skip_verify",
+		}, extra...)
+	}
+
 	for _, tc := range []struct {
 		name    string
 		args    []string
@@ -157,6 +179,36 @@ func TestVindexd_FlagValidation(t *testing.T) {
 				"--input_log_pubkey", "k.vkey",
 			},
 			wantSub: "cannot specify both --input_log_policy and --input_log_pubkey",
+		},
+		{
+			name:    "unknown_prefix_policy",
+			args:    validArgsWith("--prefix_policy", "bogus"),
+			wantSub: "unknown prefix_policy \"bogus\"",
+		},
+		{
+			name:    "regex_prefix_policy_without_file",
+			args:    validArgsWith("--prefix_policy", "regex"),
+			wantSub: "--prefix_policy_file is required with --prefix_policy=regex",
+		},
+		{
+			name:    "prefix_policy_file_without_regex_policy",
+			args:    validArgsWith("--prefix_policy_file", goodPolicy),
+			wantSub: "--prefix_policy_file requires --prefix_policy=regex",
+		},
+		{
+			name:    "prefix_policy_file_with_other_policy",
+			args:    validArgsWith("--prefix_policy", "reversed-dns", "--prefix_policy_file", goodPolicy),
+			wantSub: "--prefix_policy_file requires --prefix_policy=regex",
+		},
+		{
+			name:    "prefix_policy_file_unreadable",
+			args:    validArgsWith("--prefix_policy", "regex", "--prefix_policy_file", filepath.Join(tmpDir, "missing.policy")),
+			wantSub: "failed to read --prefix_policy_file",
+		},
+		{
+			name:    "prefix_policy_file_invalid",
+			args:    validArgsWith("--prefix_policy", "regex", "--prefix_policy_file", badPolicy),
+			wantSub: "regex prefix policy line 2: error parsing regexp",
 		},
 	} {
 		err := run(ctx, tc.args, nil)
@@ -250,7 +302,12 @@ func TestVindexd_OneshotNoListeners_SyncRestartAndDaemonServing(t *testing.T) {
 		t.Fatalf("expected interrupted --oneshot to return non-Canceled error, got: %v", err)
 	}
 
-	// 3. Daemon mode binds public and admin listeners on separate addresses.
+	// 3. Daemon mode binds public and admin listeners on separate addresses, and applies the
+	// regex prefix policy loaded from --prefix_policy_file.
+	prefixPolicy := filepath.Join(tmpDir, "prefix.policy")
+	if err := os.WriteFile(prefixPolicy, []byte("# List by the 'hello-' family only.\nallow hello-\n"), 0o644); err != nil {
+		t.Fatalf("failed to write prefix policy: %v", err)
+	}
 	srvCtx, srvCancel := context.WithCancel(ctx)
 	defer srvCancel()
 	type addrs struct{ pub, adm string }
@@ -261,6 +318,8 @@ func TestVindexd_OneshotNoListeners_SyncRestartAndDaemonServing(t *testing.T) {
 			"--listen_addr", "127.0.0.1:0",
 			"--metrics_addr", "127.0.0.1:0",
 			"--poll_interval", "100ms",
+			"--prefix_policy", "regex",
+			"--prefix_policy_file", prefixPolicy,
 		), func(l, m string) {
 			startedCh <- addrs{pub: l, adm: m}
 		})
@@ -317,6 +376,27 @@ func TestVindexd_OneshotNoListeners_SyncRestartAndDaemonServing(t *testing.T) {
 		t.Fatalf("GET public /readyz = %v/%v, want 404", pubReady, err)
 	}
 	_ = pubReady.Body.Close()
+
+	for _, tc := range []struct {
+		query    string
+		wantCode int
+		wantSub  string
+	}{
+		{"prefix=hello-", http.StatusOK, "hello-leaf-0"},
+		{"prefix=hello", http.StatusBadRequest, "prefix rejected by policy"},
+		{"prefix=hello-leaf-", http.StatusBadRequest, "prefix rejected by policy"},
+		{"key=hello-leaf-1", http.StatusOK, "hello-leaf-1"},
+	} {
+		resp, err := httpCli.Get(fmt.Sprintf("http://%s/keys?%s", bound.pub, tc.query))
+		if err != nil {
+			t.Fatalf("GET public /keys?%s failed: %v", tc.query, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.wantCode || !strings.Contains(string(body), tc.wantSub) {
+			t.Errorf("GET public /keys?%s = %d %q, want %d containing %q", tc.query, resp.StatusCode, string(body), tc.wantCode, tc.wantSub)
+		}
+	}
 
 	if err := stopDaemon(); err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("server run error: %v", err)

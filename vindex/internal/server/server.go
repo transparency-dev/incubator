@@ -80,6 +80,8 @@ type LookupStore interface {
 type PrefixPolicy func(prefix string) error
 
 // ParsePrefixPolicy resolves a policy name ('allow', 'reversed-dns', 'none') into a PrefixPolicy.
+// The 'regex' policy cannot be resolved from its name, because it needs its rules; build it with
+// ParseRegexPrefixPolicy.
 func ParsePrefixPolicy(name string) (PrefixPolicy, error) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", "allow":
@@ -88,8 +90,10 @@ func ParsePrefixPolicy(name string) (PrefixPolicy, error) {
 		return disallowPrefixPolicy, nil
 	case "reversed-dns", "domain":
 		return reversedDNSPrefixPolicy, nil
+	case "regex":
+		return nil, errors.New("prefix_policy 'regex' requires policy rules: use ParseRegexPrefixPolicy")
 	default:
-		return nil, fmt.Errorf("unknown prefix_policy %q: expected 'allow', 'reversed-dns', or 'none'", name)
+		return nil, fmt.Errorf("unknown prefix_policy %q: expected 'allow', 'reversed-dns', 'regex', or 'none'", name)
 	}
 }
 

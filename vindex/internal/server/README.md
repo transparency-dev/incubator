@@ -38,6 +38,38 @@ Lookup clients only ever observe state bounded by the latest witnessed Output Lo
 2. **Zero-Lock Pebble Reads on `/values`**: Loads the atomic `Serving_CP` pointer without acquiring any MPT lock, rejects `before > Serving_CP.InputSize` with `503 Service Unavailable` (`Retry-After: 30`), hashes `<key>` to `SHA-256(key)`, and performs a chunk-aligned backward lookup in [`internal/kvstore`](../kvstore/README.md) restricted to `[from, before)`.
 3. **Decoupled from Ingestion I/O**: Because Output Log appends, witness network roundtrips, and MPT disk `fsync` calls execute outside the in-memory MPT lock (see [`internal/tree`](../tree/README.md)), concurrent `/keys` and `/values` requests never block on background ingestion.
 
+### 1.3 Prefix Query Policies
+
+A prefix policy decides which `prefix=<key-prefix>` queries `/keys` serves; a rejected prefix returns `400 Bad Request` before any MPT work. Policies never apply to exact `key=<key>` lookups, and `maxPrefixKeys` (`413 Content Too Large`) still bounds every permitted prefix. Library callers supply any `func(prefix string) error`; `vindexd` selects a built-in policy with `--prefix_policy`:
+
+| `--prefix_policy` | Permitted prefixes |
+| :--- | :--- |
+| `allow` (default) | Every canonical key prefix. |
+| `none` (`disallow`, `deny`) | None: only exact key lookups are served. |
+| `reversed-dns` (`domain`) | Trailing-dot reversed DNS names at or below a registrable domain (`com.example.`, not `com.` or `uk.co.`), for CT/MTC-style keys. |
+| `regex` | Prefixes matching the allow and deny rules in `--prefix_policy_file`, for any other key shape. |
+
+A `regex` policy file is line-oriented text. Blank lines and lines starting with `#` are ignored; every other line is a rule:
+
+```text
+allow <pattern>
+deny <pattern>
+```
+
+- `<pattern>` is an [RE2](https://golang.org/s/re2syntax) regular expression that must match the **entire** prefix (rules are implicitly anchored at both ends), so a rule describes exactly the prefixes it covers rather than anything containing a match.
+- A rule is exactly two fields separated by whitespace, so `<pattern>` cannot contain whitespace (write `\x20` for a space), and a `#` starts a comment only at the start of a line. Text after the pattern, such as a trailing comment, is a startup error: read as part of the pattern, `deny 0000000000000000: # system` would match no key prefix and silently stop denying.
+- A prefix is permitted if it matches **at least one** `allow` rule and **no** `deny` rule. Rule order is not significant, and a prefix matching no rule is rejected.
+- A file without an `allow` rule is a startup error (use `--prefix_policy=none` to disable prefix queries), as is an unknown rule or a pattern that does not compile.
+- RE2 matches in time linear in the prefix length (at most `1024` bytes), so a policy cannot expose the server to catastrophic backtracking on client-controlled input.
+
+For example, an index whose keys are `<tenant>:<object>` with 16-hex-digit tenant IDs can let clients list one tenant's keys, but not page through tenants by partial ID, and never list the `0000000000000000` system tenant:
+
+```text
+# vindexd --prefix_policy=regex --prefix_policy_file=tenants.policy
+allow [0-9a-f]{16}:
+deny 0000000000000000:
+```
+
 ---
 
 ## 2. Verification Gate

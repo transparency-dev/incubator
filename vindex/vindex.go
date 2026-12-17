@@ -57,9 +57,21 @@ type CheckpointPolicy interface {
 }
 
 // ParsePrefixPolicy parses a named prefix query policy ("allow", "none", or "reversed-dns")
-// into a validation function suitable for ServeOptions.PrefixPolicyFunc.
+// into a validation function suitable for ServeOptions.PrefixPolicyFunc. The "regex" policy
+// cannot be parsed from its name, because it needs its rules; use ParseRegexPrefixPolicy.
 func ParsePrefixPolicy(name string) (func(prefix string) error, error) {
 	return server.ParsePrefixPolicy(name)
+}
+
+// ParseRegexPrefixPolicy parses a regex prefix policy into a validation function suitable for
+// ServeOptions.PrefixPolicyFunc.
+//
+// Each line of policy that is not blank or a '#' comment is "allow <pattern>" or
+// "deny <pattern>", where <pattern> is an RE2 regular expression matched against the entire
+// prefix. A prefix is permitted if it matches at least one allow rule and no deny rule; rule
+// order is not significant. A policy without an allow rule is an error.
+func ParseRegexPrefixPolicy(policy []byte) (func(prefix string) error, error) {
+	return server.ParseRegexPrefixPolicy(policy)
 }
 
 // StorageConfig specifies the required local persistence paths and optional tile cache path for an Engine.

@@ -75,6 +75,29 @@ func parseSigner(rawOrPath string) (note.Signer, error) {
 	return fnote.NewSigner(keyStr)
 }
 
+// parsePrefixPolicy resolves --prefix_policy and --prefix_policy_file into a prefix policy function.
+func parsePrefixPolicy(name, file string) (func(prefix string) error, error) {
+	file = strings.TrimSpace(file)
+	if strings.ToLower(strings.TrimSpace(name)) != "regex" {
+		if file != "" {
+			return nil, errors.New("--prefix_policy_file requires --prefix_policy=regex")
+		}
+		return vindex.ParsePrefixPolicy(name)
+	}
+	if file == "" {
+		return nil, errors.New("--prefix_policy_file is required with --prefix_policy=regex")
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read --prefix_policy_file %q: %w", file, err)
+	}
+	fn, err := vindex.ParseRegexPrefixPolicy(data)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --prefix_policy_file %q: %w", file, err)
+	}
+	return fn, nil
+}
+
 func startHTTPListener(addr, label string, handler http.Handler) (string, func(), error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -142,7 +165,8 @@ func run(ctx context.Context, args []string, onStarted func(listenAddr, metricsA
 	metricsAddr := fs.String("metrics_addr", ":9090", "Internal operational listener address for /metrics, /healthz, /readyz, and pprof.")
 	fs.StringVar(&serve.PathPrefix, "path_prefix", "", "Base URL path prefix to host vindex endpoints under (defaults to root).")
 	enableUI := fs.Bool("enable_ui", true, "Serve the raw wire inspector HTML UI at / and /index.html.")
-	prefixPolicyName := fs.String("prefix_policy", "allow", "Prefix query policy for /keys?prefix=<prefix>: 'allow' (default), 'reversed-dns' ('domain'), or 'none'.")
+	prefixPolicyName := fs.String("prefix_policy", "allow", "Prefix query policy for /keys?prefix=<prefix>: 'allow' (default), 'reversed-dns' ('domain'), 'regex' (rules from --prefix_policy_file), or 'none'.")
+	prefixPolicyFile := fs.String("prefix_policy_file", "", "Path to a regex prefix policy file of 'allow <pattern>' and 'deny <pattern>' rules (required with --prefix_policy=regex).")
 	fs.IntVar(&serve.MaxPrefixKeys, "max_prefix_keys", 0, "Maximum matching keys returned by a single /keys?prefix=<prefix> query before HTTP 413 (0 = default 10000).")
 	oneShot := fs.Bool("oneshot", false, "Run synchronization once against log tip and exit.")
 
@@ -227,7 +251,7 @@ func run(ctx context.Context, args []string, onStarted func(listenAddr, metricsA
 		}
 	}
 
-	prefixFn, err := vindex.ParsePrefixPolicy(*prefixPolicyName)
+	prefixFn, err := parsePrefixPolicy(*prefixPolicyName, *prefixPolicyFile)
 	if err != nil {
 		return err
 	}
