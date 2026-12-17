@@ -150,6 +150,24 @@ func TestVIndex_PublicAPIAndSharedWASMHostSurvivesClose(t *testing.T) {
 	if _, err := vindex.ParsePrefixPolicy("invalid_policy"); err == nil {
 		t.Fatal("expected ParsePrefixPolicy(invalid_policy) to fail")
 	}
+	if _, err := vindex.ParsePrefixPolicy("regex"); err == nil {
+		t.Fatal("expected ParsePrefixPolicy(regex) to fail without a policy file")
+	}
+	regexPolicy, err := vindex.ParseRegexPrefixPolicy([]byte("allow [a-z]+\\.\ndeny admin\\.\n"))
+	if err != nil {
+		t.Fatalf("ParseRegexPrefixPolicy failed: %v", err)
+	}
+	if err := regexPolicy("user."); err != nil {
+		t.Fatalf("regex policy rejected %q: %v", "user.", err)
+	}
+	for _, prefix := range []string{"admin.", "user", "user.alice"} {
+		if err := regexPolicy(prefix); err == nil {
+			t.Fatalf("regex policy permitted %q, want rejection", prefix)
+		}
+	}
+	if _, err := vindex.ParseRegexPrefixPolicy([]byte("deny admin\\.\n")); err == nil {
+		t.Fatal("expected ParseRegexPrefixPolicy without an allow rule to fail")
+	}
 
 	sharedHost, err := vindex.NewWASMHost(context.Background(), wasmtest.Bytes(), 2)
 	if err != nil {
