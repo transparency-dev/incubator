@@ -1,7 +1,7 @@
 filippo.io/mldsa v1.0.0 h1:DSyjDhIEKrGEO/RZfI60iuXI83Yzy8jDcbqMuPySK5U=
 filippo.io/mldsa v1.0.0/go.mod h1:32qQ5yj3R24Eu03iWFWchdC3OB653wPvoepWejkefbY=
-filippo.io/sunlight v0.11.0 h1:4USEta4LFsGzr8wjZ08nA7qQwlBvfwmj9mmE6WEVq0I=
-filippo.io/sunlight v0.11.0/go.mod h1:bbluDBhL15CQJrJad6a2vyJQJl3RWKA51osjimhx45o=
+filippo.io/sunlight v0.12.0 h1:jXIdOTUQQOWNV3ZEW9ZQpPniMwga+bE+jngwwGNxHLk=
+filippo.io/sunlight v0.12.0/go.mod h1:bbluDBhL15CQJrJad6a2vyJQJl3RWKA51osjimhx45o=
 filippo.io/torchwood v0.10.1-0.20261024135344-1c05157b1fd2 h1:jvnFpZovtSQykQNSPLtlEmP5SClXCWn+1zCHU8jz6cY=
 filippo.io/torchwood v0.10.1-0.20261024135344-1c05157b1fd2/go.mod h1:hZt8lhTBBCK77TmuK+q0D7mNcnt2ovQkJs+zdonDRog=
 github.com/DataDog/zstd v1.4.5 h1:EndNeuB0l9syBZhut0wns3gV1hL8zX8LIu6ZiVHWLIQ=
