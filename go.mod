@@ -5,7 +5,7 @@ go 1.27.0
 toolchain go1.27.5
 
 require (
-	filippo.io/sunlight v0.11.0
+	filippo.io/sunlight v0.12.0
 	filippo.io/torchwood v0.10.1-0.20261024135344-1c05157b1fd2
 	github.com/cockroachdb/pebble v1.1.5
 	github.com/google/go-cmp v0.7.0
