@@ -21,7 +21,7 @@ jobs:
       actions: read
       contents: read
       security-events: write
-    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@87a33814e525266e92b7ecaa23a9743ee5a702b8" # v2.7.1
+    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@a2b667c3c1f146327c5e3ec33cc24173895ae77e" # v2.7.1
     with:
       scan-args: |-
         --include-git-root
@@ -35,7 +35,7 @@ jobs:
       actions: read
       contents: read
       security-events: write
-    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@87a33814e525266e92b7ecaa23a9743ee5a702b8" # v2.7.1
+    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@a2b667c3c1f146327c5e3ec33cc24173895ae77e" # v2.7.1
     with:
       scan-args: |-
         --include-git-root
